@@ -1,0 +1,18 @@
+{
+  "expo": {
+    "name": "Hematite",
+    "slug": "hematite",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "backgroundColor": "#17191C",
+    "newArchEnabled": true,
+    "plugins": [
+      ["expo-splash-screen", { "backgroundColor": "#17191C", "image": "./assets/splash.png", "imageWidth": 96 }]
+    ],
+    "android": {
+      "package": "dev.hematite.app",
+      "backgroundColor": "#17191C"
+    }
+  }
+}
