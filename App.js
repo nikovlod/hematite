@@ -1,18 +1,20 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { BackHandler, StyleSheet, Text, View } from 'react-native';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AppState, BackHandler, PanResponder, StyleSheet, Text, View } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
-import * as SplashScreen from 'expo-splash-screen';
 import { colors } from './src/theme';
 import { loadSnapshot, saveSnapshot } from './src/storage';
-import { pickVault, listNotes, readNote, createNote, renameNote, deleteNote, makeFolder, moveNote, saveImage } from './src/vault';
+import { pickVault, listNotes, readNote, createNote, renameNote, deleteNote, makeFolder, moveNote, saveImage, vaultName, copyFolderTo } from './src/vault';
 import * as ImagePicker from 'expo-image-picker';
-import { buildIndex, indexNote, removeFromIndex, rewriteLinks } from './src/notesIndex';
+import { buildIndex, clearIndex, indexNote, removeFromIndex, rewriteLinks } from './src/notesIndex';
+import { applySyntax, applyTables } from './src/appearance';
+import Settings from './src/Settings';
+import QuickSwitcher from './src/QuickSwitcher';
 import NoteList from './src/NoteList';
 import Editor from './src/Editor';
 
-// Keep the splash up only until the cached snapshot is read, not until the vault is scanned.
-SplashScreen.preventAutoHideAsync();
+const pushRecent = (list, path) => [path].concat(list.filter(item => item !== path)).slice(0, 20);
+const remapPath = (list, from, to) => list.map(path => (path === from ? to : path));
 
 function Main() {
   const insets = useSafeAreaInsets();
@@ -20,6 +22,9 @@ function Main() {
   const [screen, setScreen] = useState('editor');
   const [notice, setNotice] = useState('');
   const [indexVersion, setIndexVersion] = useState(0);
+  const [jump, setJump] = useState(null);
+  const [searchRequest, setSearchRequest] = useState(null);
+  const [switcherOpen, setSwitcherOpen] = useState(false);
   const snapshotRef = useRef(null);
 
   const update = useCallback(patch => {
@@ -37,6 +42,9 @@ function Main() {
   async function refreshVault(vaultUri) {
     try {
       const { notes: files, folders, attachments } = await listNotes(vaultUri);
+      if (snapshotRef.current.vaultUri !== vaultUri) {
+        return; // The user switched vaults while this scan was running.
+      }
       update({ files, folders, attachments });
       await buildIndex(files); // Background read so search and backlinks work.
       setIndexVersion(version => version + 1);
@@ -48,6 +56,11 @@ function Main() {
   useEffect(() => {
     async function boot() {
       const saved = await loadSnapshot();
+      if (saved.vaultUri && !saved.vaults.some(vault => vault.uri === saved.vaultUri)) {
+        saved.vaults = saved.vaults.concat([{ uri: saved.vaultUri, name: vaultName(saved.vaultUri) }]);
+      }
+      applySyntax(saved.settings.syntax);
+      applyTables(saved.settings.tables);
       snapshotRef.current = saved;
       setSnapshot(saved);
       setScreen(saved.lastNote ? 'editor' : 'list');
@@ -60,6 +73,10 @@ function Main() {
 
   useEffect(() => {
     const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (screen === 'settings') {
+        setScreen('list');
+        return true;
+      }
       if (screen === 'list' && snapshotRef.current && snapshotRef.current.lastNote) {
         setScreen('editor');
         return true;
@@ -69,20 +86,101 @@ function Main() {
     return () => subscription.remove();
   }, [screen]);
 
-  async function chooseVault() {
-    const vaultUri = await pickVault();
-    if (!vaultUri) {
+  // Swiping left on the notes list goes back to the note you were reading.
+  const listSwipe = useMemo(() => PanResponder.create({
+    onMoveShouldSetPanResponderCapture: (event, gesture) => Math.abs(gesture.dx) > 24 && Math.abs(gesture.dx) > Math.abs(gesture.dy) * 2,
+    onPanResponderRelease: (event, gesture) => {
+      if (gesture.dx < -70 && snapshotRef.current && snapshotRef.current.lastNote) {
+        setScreen('editor');
+      }
+    }
+  }), []);
+
+  useEffect(() => {
+    const subscription = AppState.addEventListener('change', state => {
+      if (state !== 'active' && snapshotRef.current) {
+        saveSnapshot(snapshotRef.current);
+      }
+    });
+    return () => subscription.remove();
+  }, []);
+
+  function switchVault(uri) {
+    const current = snapshotRef.current;
+    if (uri === current.vaultUri) {
+      setScreen('list');
       return;
     }
-    update({ vaultUri, files: [], folders: [], attachments: [], lastNote: null });
-    refreshVault(vaultUri);
+    const stash = Object.assign({}, current.stash);
+    if (current.vaultUri) {
+      stash[current.vaultUri] = { files: current.files, folders: current.folders, attachments: current.attachments, lastNote: current.lastNote, favorites: current.favorites, recent: current.recent };
+    }
+    const target = Object.assign({ files: [], folders: [], attachments: [], lastNote: null, favorites: [], recent: [] }, stash[uri] || {});
+    clearIndex();
+    update(Object.assign({ vaultUri: uri, stash }, target));
+    setScreen('list');
+    refreshVault(uri);
   }
 
-  async function openNote(file) {
+  async function addVault() {
+    const uri = await pickVault();
+    if (!uri) {
+      return;
+    }
+    const current = snapshotRef.current;
+    if (!current.vaults.some(vault => vault.uri === uri)) {
+      update({ vaults: current.vaults.concat([{ uri, name: vaultName(uri) }]) });
+    }
+    switchVault(uri);
+  }
+
+  function removeVault(uri) {
+    const current = snapshotRef.current;
+    const vaults = current.vaults.filter(vault => vault.uri !== uri);
+    const stash = Object.assign({}, current.stash);
+    delete stash[uri];
+    update({ vaults, stash });
+    if (uri !== current.vaultUri) {
+      return;
+    }
+    clearIndex();
+    const next = vaults[0];
+    const target = Object.assign({ files: [], folders: [], attachments: [], lastNote: null, favorites: [], recent: [] }, next && stash[next.uri] ? stash[next.uri] : {});
+    update(Object.assign({ vaultUri: next ? next.uri : null }, target));
+    setScreen('list');
+    if (next) {
+      refreshVault(next.uri);
+    }
+  }
+
+  function changeSyntax(key, color) {
+    const overrides = Object.assign({}, snapshotRef.current.settings.syntax, { [key]: color });
+    applySyntax(overrides);
+    update({ settings: Object.assign({}, snapshotRef.current.settings, { syntax: overrides }) });
+  }
+
+  function resetSyntax() {
+    applySyntax({});
+    update({ settings: Object.assign({}, snapshotRef.current.settings, { syntax: {} }) });
+  }
+
+  function changeTable(key, value) {
+    const overrides = Object.assign({}, snapshotRef.current.settings.tables, { [key]: value });
+    applyTables(overrides);
+    update({ settings: Object.assign({}, snapshotRef.current.settings, { tables: overrides }) });
+  }
+
+  function resetTables() {
+    applyTables({});
+    update({ settings: Object.assign({}, snapshotRef.current.settings, { tables: {} }) });
+  }
+
+  async function openNote(file, snippet) {
     try {
       const text = await readNote(file.uri);
       indexNote(file.uri, text);
-      update({ lastNote: { uri: file.uri, name: file.name, path: file.path, text } });
+      update({ lastNote: { uri: file.uri, name: file.name, path: file.path, text }, recent: pushRecent(snapshotRef.current.recent, file.path) });
+      setJump(snippet ? { uri: file.uri, line: snippet.line, col: snippet.col, length: snippet.length, term: snippet.match } : null);
       setScreen('editor');
     } catch (error) {
       showNotice('Could not open ' + file.name);
@@ -94,7 +192,7 @@ function Main() {
     try {
       const created = await createNote(folder ? folder.uri : current.vaultUri, name, folder ? folder.path + '/' : '');
       const files = current.files.concat([created]).sort((a, b) => a.name.localeCompare(b.name));
-      update({ files, lastNote: Object.assign({ text: '' }, created) });
+      update({ files, lastNote: Object.assign({ text: '' }, created), recent: pushRecent(snapshotRef.current.recent, created.path) });
       setScreen('editor');
     } catch (error) {
       showNotice('Could not create ' + name);
@@ -126,7 +224,8 @@ function Main() {
     indexNote(uri, text);
     // Ignore saves from a note we have already switched away from.
     if (current.lastNote && current.lastNote.uri === uri) {
-      update({ lastNote: Object.assign({}, current.lastNote, { text }) });
+      // Update the cache quietly; it is written to disk when you leave the note or background the app.
+      snapshotRef.current = Object.assign({}, current, { lastNote: Object.assign({}, current.lastNote, { text }) });
     }
   }
 
@@ -146,7 +245,7 @@ function Main() {
       removeFromIndex(note.uri);
       indexNote(moved.uri, note.text);
       const files = current.files.filter(file => file.uri !== note.uri).concat([moved]).sort((a, b) => a.name.localeCompare(b.name));
-      update({ files, lastNote: Object.assign({ text: note.text }, moved) });
+      update({ files, lastNote: Object.assign({ text: note.text }, moved), favorites: remapPath(current.favorites, note.path, moved.path), recent: remapPath(current.recent, note.path, moved.path) });
       return true;
     } catch (error) {
       showNotice('Could not move ' + note.name);
@@ -181,9 +280,16 @@ function Main() {
       }
       const asset = result.assets[0];
       const isPng = asset.mimeType === 'image/png';
-      const saved = await saveImage(current.vaultUri, 'Image ' + Date.now() + (isPng ? '.png' : '.jpg'), asset.base64, isPng ? 'image/png' : 'image/jpeg');
+      let folder = current.folders.find(item => item.path === 'attachments');
+      if (!folder) {
+        const uri = await makeFolder(current.vaultUri, 'attachments');
+        folder = { uri, name: 'attachments', path: 'attachments' };
+        update({ folders: snapshotRef.current.folders.concat([folder]) });
+      }
+      const fileName = 'Image ' + Date.now() + (isPng ? '.png' : '.jpg');
+      const saved = await saveImage(folder.uri, fileName, asset.base64, isPng ? 'image/png' : 'image/jpeg', 'attachments/');
       update({ attachments: snapshotRef.current.attachments.concat([saved]) });
-      return saved.name;
+      return saved.path;
     } catch (error) {
       showNotice('Could not add the image');
       return null;
@@ -203,6 +309,170 @@ function Main() {
     } catch (error) {
       showNotice('Could not create folder ' + name);
     }
+  }
+
+  // Moves several notes into one folder (or the vault root). Notes that would clash by name are skipped.
+  async function moveNotes(uris, destination) {
+    const vaultUri = snapshotRef.current.vaultUri;
+    const folderPath = destination ? destination.path + '/' : '';
+    let files = snapshotRef.current.files;
+    let lastNote = snapshotRef.current.lastNote;
+    let moved = 0;
+    let skipped = 0;
+    let favorites = snapshotRef.current.favorites;
+    let recent = snapshotRef.current.recent;
+    for (const uri of uris) {
+      const note = files.find(file => file.uri === uri);
+      if (!note || folderPath + note.name + '.md' === note.path) {
+        continue;
+      }
+      const newPath = folderPath + note.name + '.md';
+      if (files.some(file => file.path.toLowerCase() === newPath.toLowerCase())) {
+        skipped += 1;
+        continue;
+      }
+      try {
+        const text = await readNote(note.uri);
+        const created = await moveNote(vaultUri, note, destination, text);
+        removeFromIndex(note.uri);
+        indexNote(created.uri, text);
+        files = files.filter(file => file.uri !== note.uri).concat([created]);
+        if (lastNote && lastNote.uri === note.uri) {
+          lastNote = Object.assign({ text }, created);
+        }
+        moved += 1;
+        favorites = remapPath(favorites, note.path, created.path);
+        recent = remapPath(recent, note.path, created.path);
+      } catch (error) {
+        skipped += 1;
+      }
+    }
+    files = files.slice().sort((a, b) => a.name.localeCompare(b.name));
+    update({ files, lastNote, favorites, recent });
+    showNotice('Moved ' + moved + (moved === 1 ? ' note' : ' notes') + (skipped > 0 ? ' · ' + skipped + ' skipped' : ''));
+  }
+
+  async function deleteNotes(uris) {
+    const gone = new Set();
+    for (const uri of uris) {
+      try {
+        await deleteNote(uri);
+        removeFromIndex(uri);
+        gone.add(uri);
+      } catch (error) {
+        console.warn('Hematite: could not delete', uri, error);
+      }
+    }
+    const current = snapshotRef.current;
+    update({
+      files: current.files.filter(file => !gone.has(file.uri)),
+      lastNote: current.lastNote && gone.has(current.lastNote.uri) ? null : current.lastNote
+    });
+    showNotice('Deleted ' + gone.size + (gone.size === 1 ? ' note' : ' notes') + (gone.size < uris.length ? ' · ' + (uris.length - gone.size) + ' failed' : ''));
+  }
+
+  function setFavorite(paths, on) {
+    const current = snapshotRef.current.favorites;
+    const next = on ? current.concat(paths.filter(path => !current.includes(path))) : current.filter(path => !paths.includes(path));
+    update({ favorites: next });
+  }
+
+  // Android has no rename or move for folders, so the folder is copied, the copy is checked, and then the
+  // original is removed. If anything goes wrong the original is left alone.
+  async function relocateFolder(folder, destination, newName) {
+    const current = snapshotRef.current;
+    const name = newName || folder.name;
+    const newPath = (destination ? destination.path + '/' : '') + name;
+    if (newPath === folder.path) {
+      return;
+    }
+    if (!name || /[\\/:*?"<>|]/.test(name)) {
+      showNotice('Folder names cannot be empty or contain \\ / : * ? " < > |');
+      return;
+    }
+    if (newPath.startsWith(folder.path + '/')) {
+      showNotice('A folder cannot be moved into itself.');
+      return;
+    }
+    if (current.folders.some(item => item.path.toLowerCase() === newPath.toLowerCase())) {
+      showNotice('A folder named ' + name + ' already exists there.');
+      return;
+    }
+    showNotice('Moving "' + folder.name + '"…');
+    const prefix = folder.path + '/';
+    let target = null;
+    try {
+      target = await copyFolderTo(folder, destination ? destination.uri : current.vaultUri, name);
+      const expected = current.files.filter(file => file.path.startsWith(prefix)).length;
+      const copied = await listNotes(target);
+      if (copied.notes.length !== expected) {
+        throw new Error('The copy is missing notes');
+      }
+      await deleteNote(folder.uri);
+    } catch (error) {
+      if (target) {
+        try {
+          await deleteNote(target);
+        } catch (cleanup) {
+          console.warn('Hematite: could not remove the partial copy', cleanup);
+        }
+      }
+      showNotice('Could not move the folder. Nothing was changed.');
+      return;
+    }
+    const scan = await listNotes(current.vaultUri);
+    const remap = path => (path === folder.path ? newPath : path.startsWith(prefix) ? newPath + '/' + path.slice(prefix.length) : path);
+    const open = snapshotRef.current.lastNote;
+    let lastNote = open;
+    if (open && open.path.startsWith(prefix)) {
+      const path = remap(open.path);
+      const file = scan.notes.find(item => item.path === path);
+      lastNote = file ? Object.assign({}, open, { uri: file.uri, path }) : null;
+    }
+    clearIndex();
+    update({
+      files: scan.notes,
+      folders: scan.folders,
+      attachments: scan.attachments,
+      lastNote,
+      favorites: snapshotRef.current.favorites.map(remap),
+      recent: snapshotRef.current.recent.map(remap)
+    });
+    buildIndex(scan.notes).then(() => setIndexVersion(version => version + 1));
+    showNotice('Moved "' + folder.name + '"');
+  }
+
+  function renameFolder(folder, newName) {
+    const slash = folder.path.lastIndexOf('/');
+    const parent = slash === -1 ? null : snapshotRef.current.folders.find(item => item.path === folder.path.slice(0, slash)) || null;
+    relocateFolder(folder, parent, newName);
+  }
+
+  function moveFolder(folder, destination) {
+    relocateFolder(folder, destination, folder.name);
+  }
+
+  // The open note was rewritten as a fresh file (see saveNoteText). The editor stays open and keeps its place.
+  function replaceFile(created, text) {
+    const current = snapshotRef.current;
+    const old = current.lastNote;
+    if (!old) {
+      return;
+    }
+    removeFromIndex(old.uri);
+    indexNote(created.uri, text);
+    update({
+      files: current.files.map(file => (file.uri === old.uri ? Object.assign({}, file, { uri: created.uri }) : file)),
+      lastNote: Object.assign({}, old, { uri: created.uri, text })
+    });
+  }
+
+  function openTag(tag) {
+    setSnapshot(snapshotRef.current);
+    saveSnapshot(snapshotRef.current);
+    setJump(null);
+    setSearchRequest({ text: '#' + tag });
+    setScreen('list');
   }
 
   function openDaily() {
@@ -228,11 +498,15 @@ function Main() {
     try {
       const renamed = await renameNote(current.vaultUri, note, newName, note.text);
       const others = current.files.filter(file => file.uri !== note.uri);
-      const changed = await rewriteLinks(note.name, newName, others);
+      const { changed, replaced } = await rewriteLinks(note.name, newName, others, current.vaultUri);
       removeFromIndex(note.uri);
       indexNote(renamed.uri, note.text);
-      const files = others.concat([renamed]).sort((a, b) => a.name.localeCompare(b.name));
-      update({ files, lastNote: Object.assign({ text: note.text }, renamed) });
+      const swapped = others.map(file => {
+        const swap = replaced.find(item => item.from === file.uri);
+        return swap ? Object.assign({}, file, { uri: swap.to }) : file;
+      });
+      const files = swapped.concat([renamed]).sort((a, b) => a.name.localeCompare(b.name));
+      update({ files, lastNote: Object.assign({ text: note.text }, renamed), favorites: remapPath(current.favorites, note.path, renamed.path), recent: remapPath(current.recent, note.path, renamed.path) });
       if (changed > 0) {
         showNotice('Renamed and updated links in ' + changed + ' notes');
       }
@@ -261,26 +535,44 @@ function Main() {
   }
 
   return (
-    <View style={[styles.root, { paddingTop: insets.top, paddingBottom: insets.bottom }]} onLayout={() => SplashScreen.hideAsync()}>
+    <View style={[styles.root, { paddingTop: insets.top, paddingBottom: insets.bottom }]}>
       <StatusBar style="light" />
-      {screen === 'editor' && snapshot.lastNote ? (
+      {screen === 'settings' ? (
+        <Settings
+          overrides={snapshot.settings.syntax}
+          onChange={changeSyntax}
+          onReset={resetSyntax}
+          tables={snapshot.settings.tables || {}}
+          onTableChange={changeTable}
+          onTableReset={resetTables}
+          onClose={() => setScreen('list')}
+        />
+      ) : screen === 'editor' && snapshot.lastNote ? (
         <Editor
-          key={snapshot.lastNote.uri}
+          key={snapshot.lastNote.path}
           note={snapshot.lastNote}
           files={snapshot.files}
           attachments={snapshot.attachments}
           folders={snapshot.folders}
           indexVersion={indexVersion}
           onSaved={handleSaved}
+          jump={jump}
+          vaultUri={snapshot.vaultUri}
+          onReplaced={replaceFile}
+          isFavorite={snapshot.lastNote ? snapshot.favorites.includes(snapshot.lastNote.path) : false}
+          onToggleFavorite={() => snapshot.lastNote && setFavorite([snapshot.lastNote.path], !snapshot.favorites.includes(snapshot.lastNote.path))}
+          onSwitcher={() => setSwitcherOpen(true)}
+          onOpenTag={openTag}
           onOpenLink={openLink}
           onOpenNote={openNote}
-          onShowList={() => setScreen('list')}
+          onShowList={() => { setSnapshot(snapshotRef.current); saveSnapshot(snapshotRef.current); setJump(null); setScreen('list'); }}
           onRename={renameCurrent}
           onDelete={deleteCurrent}
           onMove={moveCurrent}
           onAddImage={addImage}
         />
       ) : (
+        <View style={styles.fill} {...listSwipe.panHandlers}>
         <NoteList
           files={snapshot.files}
           folders={snapshot.folders}
@@ -291,9 +583,36 @@ function Main() {
           onNewFolder={addFolder}
           onDeleteFolder={removeFolder}
           onDaily={openDaily}
-          onPickVault={chooseVault}
+          onPickVault={addVault}
+          vaults={snapshot.vaults}
+          vaultUri={snapshot.vaultUri}
+          onSwitchVault={switchVault}
+          onRemoveVault={removeVault}
+          onSettings={() => setScreen('settings')}
+          searchRequest={searchRequest}
+          onSearchHandled={() => setSearchRequest(null)}
+          onMoveNotes={moveNotes}
+          onDeleteNotes={deleteNotes}
+          activePath={snapshot.lastNote ? snapshot.lastNote.path : null}
+          favorites={snapshot.favorites}
+          onFavorite={setFavorite}
+          onSwitcher={() => setSwitcherOpen(true)}
+          onRenameFolder={renameFolder}
+          onMoveFolder={moveFolder}
         />
+        </View>
       )}
+      {switcherOpen ? (
+        <QuickSwitcher
+          files={snapshot.files}
+          favorites={snapshot.favorites}
+          recent={snapshot.recent}
+          onFavorite={setFavorite}
+          onChoose={file => { setSwitcherOpen(false); openNote(file); }}
+          onCreate={name => { setSwitcherOpen(false); createAndOpen(name); }}
+          onClose={() => setSwitcherOpen(false)}
+        />
+      ) : null}
       {notice !== '' ? <Text style={styles.notice}>{notice}</Text> : null}
     </View>
   );
@@ -301,6 +620,7 @@ function Main() {
 
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: colors.background },
+  fill: { flex: 1 },
   notice: {
     position: 'absolute', left: 16, right: 16, bottom: 32, padding: 12, borderRadius: 8,
     backgroundColor: colors.surface, color: colors.text, borderLeftWidth: 3, borderLeftColor: colors.streak

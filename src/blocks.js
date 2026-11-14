@@ -112,8 +112,10 @@ export function continuation(line) {
 function shouldPair(ch, before, next) {
   const previous = before.slice(-1);
   if (next && /[A-Za-z0-9]/.test(next)) return false;
-  if (ch === '*') return before.trim() !== '';
-  if (ch === '_' || ch === '"' || ch === '`' || ch === '~') return !/[A-Za-z0-9]/.test(previous);
+  if (ch === '*') return before.trim() !== '' && previous !== '*';
+  if (ch === '_' || ch === '~') return !/[A-Za-z0-9]/.test(previous) && previous !== ch;
+  if (ch === '"') return !/[A-Za-z0-9]/.test(previous);
+  if (ch === '`') return !/[A-Za-z0-9`]/.test(previous);
   return true;
 }
 
@@ -128,32 +130,42 @@ function findChange(oldText, newText, selectionStart, insertion) {
 }
 
 /**
- * Closes brackets and markdown marks as you type, types over a closing mark, and deletes empty pairs.
+ * Closes brackets and markdown marks as you type and leaves the caret between them,
+ * types over a closing mark, turns *|* into **|**, and deletes empty pairs.
  * @param {string} oldText - Block text before the keystroke.
  * @param {string} newText - Block text after the keystroke.
- * @param {number} selectionStart - Caret position before the keystroke.
- * @returns {{text: string, caret: number}|null} Replacement text and caret, or null to accept as typed.
+ * @param {number} selectionStart - Caret position reported by the input.
+ * @param {number} justPairedAt - Caret position right after the last auto-inserted pair, or -1.
+ * @returns {{text: string, caret: number, paired: boolean}|null} Replacement, or null to accept as typed.
  */
-export function applyTyping(oldText, newText, selectionStart) {
+export function applyTyping(oldText, newText, selectionStart, justPairedAt) {
   if (newText.length === oldText.length + 1) {
     const at = findChange(oldText, newText, selectionStart, true);
     if (at === undefined) return null;
     const ch = newText[at];
     const before = oldText.slice(0, at);
     const next = oldText[at];
-    const doubling = '*_~'.includes(ch) && before.slice(-1) === ch && next === ch && before.slice(-2, -1) !== ch;
-    if (CLOSERS.includes(ch) && next === ch && !doubling) {
-      return { text: oldText, caret: at + 1 };
+    const rest = oldText.slice(at);
+    if ('*_~'.includes(ch)) {
+      if (justPairedAt === at && before.slice(-1) === ch && next === ch) {
+        return { text: before + ch + ch + rest, caret: at + 1, paired: true }; // *|* then * gives **|**
+      }
+      if (before.slice(-1) === ch && before.slice(0, -1).trim() === '' && next !== ch) {
+        return { text: before + ch + ch + ch + rest, caret: at + 1, paired: true }; // line start: ** gives **|**
+      }
     }
-    if (PAIRS[ch] && (doubling || shouldPair(ch, before, next))) {
-      return { text: before + ch + PAIRS[ch] + oldText.slice(at), caret: at + 1 };
+    if (CLOSERS.includes(ch) && next === ch) {
+      return { text: oldText, caret: at + 1, paired: false };
+    }
+    if (PAIRS[ch] && shouldPair(ch, before, next)) {
+      return { text: before + ch + PAIRS[ch] + rest, caret: at + 1, paired: true };
     }
     return null;
   }
   if (newText.length === oldText.length - 1) {
     const at = findChange(oldText, newText, selectionStart, false);
     if (at !== undefined && PAIRS[oldText[at]] && oldText[at + 1] === PAIRS[oldText[at]]) {
-      return { text: oldText.slice(0, at) + oldText.slice(at + 2), caret: at };
+      return { text: oldText.slice(0, at) + oldText.slice(at + 2), caret: at, paired: false };
     }
   }
   return null;

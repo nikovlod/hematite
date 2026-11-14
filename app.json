@@ -2,17 +2,35 @@
   "expo": {
     "name": "Hematite",
     "slug": "hematite",
-    "version": "0.1.0",
+    "version": "0.8.5",
     "orientation": "portrait",
     "userInterfaceStyle": "dark",
     "backgroundColor": "#17191C",
     "newArchEnabled": true,
     "plugins": [
-      ["expo-splash-screen", { "backgroundColor": "#17191C", "image": "./assets/splash.png", "imageWidth": 96 }]
+      [
+        "expo-splash-screen",
+        {
+          "backgroundColor": "#17191C",
+          "image": "./assets/splash-blank.png",
+          "imageWidth": 1
+        }
+      ]
     ],
     "android": {
-      "package": "dev.hematite.app",
-      "backgroundColor": "#17191C"
+      "package": "niko.hematite.app",
+      "backgroundColor": "#17191C",
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "monochromeImage": "./assets/adaptive-icon-mono.png",
+        "backgroundColor": "#17191C"
+      }
+    },
+    "icon": "./assets/icon.png",
+    "extra": {
+      "eas": {
+        "projectId": "2bc3c39c-3a02-40d0-95db-c5af1ca171de"
+      }
     }
   }
 }

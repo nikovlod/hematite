@@ -3,7 +3,7 @@ import * as FileSystem from 'expo-file-system/legacy';
 const SNAPSHOT_PATH = FileSystem.documentDirectory + 'hematite-snapshot.json';
 
 function emptySnapshot() {
-  return { vaultUri: null, files: [], folders: [], attachments: [], lastNote: null };
+  return { vaultUri: null, vaults: [], stash: {}, settings: { syntax: {}, tables: {} }, files: [], folders: [], attachments: [], lastNote: null, favorites: [], recent: [] };
 }
 
 /**

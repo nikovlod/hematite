@@ -192,9 +192,95 @@ export async function moveNote(rootUri, note, destination, text) {
  * @param {string} mimeType - image/png or image/jpeg.
  * @returns {Promise<{uri: string, name: string, path: string}>}
  */
-export async function saveImage(rootUri, name, base64, mimeType) {
-  const uri = await SAF.createFileAsync(rootUri, name, mimeType);
+export async function saveImage(directoryUri, name, base64, mimeType, folderPath = '') {
+  const uri = await SAF.createFileAsync(directoryUri, name, mimeType);
   await FileSystem.writeAsStringAsync(uri, base64, { encoding: FileSystem.EncodingType.Base64 });
   const savedName = documentId(uri).split('/').pop();
-  return { uri, name: savedName, path: savedName };
+  return { uri, name: savedName, path: folderPath + savedName };
+}
+
+/**
+ * A short display name for a vault folder.
+ * @param {string} uri - The vault folder URI.
+ * @returns {string}
+ */
+export function vaultName(uri) {
+  return documentId(uri).split('/').pop().split(':').pop() || 'Vault';
+}
+
+/**
+ * Saves a note's text. On some Android versions a write does not shorten a file, so when the new text
+ * is shorter the old text can survive at the end of the file and "come back". After a shorter write the
+ * file is read back, and if the old tail is still there the note is rewritten as a fresh file with the
+ * same name.
+ * @param {string} rootUri - The vault folder URI.
+ * @param {{uri: string, name: string, path: string}} note - The note being saved.
+ * @param {string} text - The new text.
+ * @param {boolean} mightHaveShrunk - True when the text is shorter than what was there before.
+ * @returns {Promise<{uri: string, name: string, path: string}|null>} The replacement file, or null when the plain write was enough.
+ */
+export async function saveNoteText(rootUri, note, text, mightHaveShrunk) {
+  await FileSystem.writeAsStringAsync(note.uri, text);
+  if (!mightHaveShrunk) {
+    return null;
+  }
+  const check = await FileSystem.readAsStringAsync(note.uri);
+  if (check === text) {
+    return null;
+  }
+  const directory = parentUri(rootUri, note.path);
+  await FileSystem.deleteAsync(note.uri, { idempotent: true });
+  const uri = await SAF.createFileAsync(directory, note.name + '.md', 'application/octet-stream');
+  await FileSystem.writeAsStringAsync(uri, text);
+  return { uri, name: note.name, path: note.path };
+}
+
+const MAX_COPY_BYTES = 30 * 1024 * 1024;
+
+async function copyChildren(sourceUri, targetUri) {
+  const children = await SAF.readDirectoryAsync(sourceUri);
+  for (const child of children) {
+    const name = documentId(child).split('/').pop();
+    const info = await FileSystem.getInfoAsync(child);
+    let isFolder = Boolean(info.isDirectory);
+    if (!isFolder) {
+      // Some providers do not say; a readable, non-empty listing means it is a folder.
+      try {
+        isFolder = (await SAF.readDirectoryAsync(child)).length > 0;
+      } catch (error) {
+        isFolder = false;
+      }
+    }
+    if (isFolder) {
+      const inner = await SAF.makeDirectoryAsync(targetUri, name);
+      await copyChildren(child, inner);
+    } else {
+      if (info.size && info.size > MAX_COPY_BYTES) {
+        throw new Error('File too large to move: ' + name);
+      }
+      const data = await FileSystem.readAsStringAsync(child, { encoding: FileSystem.EncodingType.Base64 });
+      const created = await SAF.createFileAsync(targetUri, name, 'application/octet-stream');
+      await FileSystem.writeAsStringAsync(created, data, { encoding: FileSystem.EncodingType.Base64 });
+    }
+  }
+}
+
+/**
+ * Copies a whole folder, with everything inside it, under a new name or into another folder.
+ * Android's folder access has no rename or move for folders, so the caller checks the copy and then
+ * deletes the original. If anything fails, the partial copy is removed and the original is untouched.
+ * @param {{uri: string}} folder - The folder to copy.
+ * @param {string} parentUri - Where the copy goes (the vault root or another folder).
+ * @param {string} name - The copy's folder name.
+ * @returns {Promise<string>} The copy's URI.
+ */
+export async function copyFolderTo(folder, parentUri, name) {
+  const target = await SAF.makeDirectoryAsync(parentUri, name);
+  try {
+    await copyChildren(folder.uri, target);
+  } catch (error) {
+    await FileSystem.deleteAsync(target, { idempotent: true });
+    throw error;
+  }
+  return target;
 }

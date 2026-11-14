@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from 'react';
-import { Image, Linking, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Image, Linking, Modal, PanResponder, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import * as FileSystem from 'expo-file-system/legacy';
 import { parseFrontmatter } from './markdown';
+import { syntax } from './appearance';
 import { colors } from './theme';
 
 const INLINE_PATTERN = /(\*\*[^*\n]+\*\*|~~[^~\n]+~~|==[^=\n]+==|\*[^*\n]+\*|`[^`\n]+`|\[\[[^\]\n]+\]\]|\[[^\]\n]+\]\([^)\n]+\)|#[A-Za-z][\w/-]*)/;
@@ -14,7 +15,7 @@ const imageCache = new Map();
 
 export function headingStyle(level) {
   const size = HEADING_SIZES[level - 1];
-  return { fontSize: size, lineHeight: Math.round(size * 1.35), fontWeight: '700', color: colors.accent };
+  return { fontSize: size, lineHeight: Math.round(size * 1.35), fontWeight: '700', color: syntax()['heading' + level] };
 }
 
 export function splitRow(line) {
@@ -46,31 +47,103 @@ export function extractOutline(text) {
 }
 
 export function inlineNodes(content, onOpenLink) {
+  const palette = syntax();
+  const linkStyle = { color: palette.link, textDecorationLine: 'underline' };
   return content.split(INLINE_PATTERN).map((piece, index) => {
     if (index % 2 === 0) return piece;
-    if (piece.startsWith('**')) return <Text key={index} style={styles.bold}>{piece.slice(2, -2)}</Text>;
-    if (piece.startsWith('~~')) return <Text key={index} style={styles.strike}>{piece.slice(2, -2)}</Text>;
-    if (piece.startsWith('==')) return <Text key={index} style={styles.highlight}>{piece.slice(2, -2)}</Text>;
-    if (piece.startsWith('`')) return <Text key={index} style={styles.code}>{piece.slice(1, -1)}</Text>;
-    if (piece.startsWith('#')) return <Text key={index} style={styles.tag}>{piece}</Text>;
+    if (piece.startsWith('**')) return <Text key={index} style={{ fontWeight: '700', color: palette.bold }}>{piece.slice(2, -2)}</Text>;
+    if (piece.startsWith('~~')) return <Text key={index} style={{ textDecorationLine: 'line-through', color: palette.strike }}>{piece.slice(2, -2)}</Text>;
+    if (piece.startsWith('==')) return <Text key={index} style={{ backgroundColor: palette.highlight, color: colors.text }}>{piece.slice(2, -2)}</Text>;
+    if (piece.startsWith('`')) return <Text key={index} style={{ color: palette.code }}>{piece.slice(1, -1)}</Text>;
+    if (piece.startsWith('#')) return <Text key={index} style={{ color: palette.tag }}>{piece}</Text>;
     if (piece.startsWith('[[')) {
       const parts = piece.slice(2, -2).split('|');
       const target = parts[0].split('#')[0].trim();
-      return <Text key={index} style={styles.link} onPress={() => onOpenLink(target)}>{parts.length > 1 ? parts[1] : parts[0]}</Text>;
+      return <Text key={index} style={linkStyle} onPress={() => onOpenLink(target)}>{parts.length > 1 ? parts[1] : parts[0]}</Text>;
     }
     if (piece.startsWith('[')) {
       const split = piece.indexOf('](');
       const url = piece.slice(split + 2, -1);
-      return <Text key={index} style={styles.link} onPress={() => Linking.openURL(url)}>{piece.slice(1, split)}</Text>;
+      return <Text key={index} style={linkStyle} onPress={() => Linking.openURL(url)}>{piece.slice(1, split)}</Text>;
     }
-    return <Text key={index} style={styles.italic}>{piece.slice(1, -1)}</Text>;
+    return <Text key={index} style={{ fontStyle: 'italic', color: palette.italic }}>{piece.slice(1, -1)}</Text>;
   });
 }
 
-function EmbeddedImage({ name, attachments }) {
-  const wanted = decodeURIComponent(name).split('/').pop().toLowerCase();
-  const attachment = attachments.find(item => item.name.toLowerCase() === wanted);
+function distance(a, b) {
+  return Math.hypot(a.pageX - b.pageX, a.pageY - b.pageY);
+}
+
+// Full-screen viewer: pinch to zoom, drag when zoomed, double-tap to toggle zoom.
+function ZoomView({ source, onClose }) {
+  const [view, setView] = useState({ scale: 1, x: 0, y: 0 });
+  const state = useRef({ scale: 1, x: 0, y: 0, base: { scale: 1, x: 0, y: 0 }, pinch: 0, lastTap: 0 }).current;
+
+  const responder = useMemo(() => PanResponder.create({
+    onStartShouldSetPanResponder: () => true,
+    onMoveShouldSetPanResponder: () => true,
+    onPanResponderGrant: () => {
+      state.base = { scale: state.scale, x: state.x, y: state.y };
+      state.pinch = 0;
+    },
+    onPanResponderMove: (event, gesture) => {
+      const touches = event.nativeEvent.touches;
+      if (touches.length >= 2) {
+        const current = distance(touches[0], touches[1]);
+        if (state.pinch === 0) {
+          state.pinch = current;
+          state.base.scale = state.scale;
+        }
+        state.scale = Math.min(6, Math.max(1, state.base.scale * current / state.pinch));
+      } else if (state.scale > 1 && state.pinch === 0) {
+        state.x = state.base.x + gesture.dx;
+        state.y = state.base.y + gesture.dy;
+      }
+      setView({ scale: state.scale, x: state.x, y: state.y });
+    },
+    onPanResponderRelease: (event, gesture) => {
+      const isTap = Math.abs(gesture.dx) < 8 && Math.abs(gesture.dy) < 8 && state.pinch === 0;
+      const now = Date.now();
+      if (isTap && now - state.lastTap < 300) {
+        state.scale = state.scale > 1 ? 1 : 2.5;
+        state.x = 0;
+        state.y = 0;
+      }
+      if (isTap) {
+        state.lastTap = now;
+      }
+      if (state.scale <= 1) {
+        state.x = 0;
+        state.y = 0;
+      }
+      setView({ scale: state.scale, x: state.x, y: state.y });
+    }
+  }), [state]);
+
+  return (
+    <Modal visible animationType="fade" onRequestClose={onClose} statusBarTranslucent>
+      <View style={styles.zoomBackdrop} {...responder.panHandlers}>
+        <Image
+          source={{ uri: source }}
+          resizeMode="contain"
+          style={[styles.zoomImage, { transform: [{ translateX: view.x }, { translateY: view.y }, { scale: view.scale }] }]}
+        />
+        <Pressable style={styles.zoomClose} onPress={onClose} hitSlop={12}>
+          <Text style={styles.zoomCloseText}>✕</Text>
+        </Pressable>
+        <Text style={styles.zoomHint}>Pinch or double-tap to zoom</Text>
+      </View>
+    </Modal>
+  );
+}
+
+function EmbeddedImage({ name, attachments, onEdit }) {
+  const wanted = decodeURIComponent(name).toLowerCase();
+  const baseName = wanted.split('/').pop();
+  const attachment = attachments.find(item => item.path.toLowerCase() === wanted)
+    || attachments.find(item => item.name.toLowerCase() === baseName);
   const [source, setSource] = useState(attachment ? imageCache.get(attachment.uri) : undefined);
+  const [zoomed, setZoomed] = useState(false);
 
   useEffect(() => {
     if (!attachment || imageCache.has(attachment.uri)) return undefined;
@@ -86,7 +159,17 @@ function EmbeddedImage({ name, attachments }) {
 
   if (!attachment) return <Text style={styles.muted}>Missing image: {name}</Text>;
   if (!source) return <Text style={styles.muted}>Loading image…</Text>;
-  return <Image source={{ uri: source }} style={styles.image} resizeMode="contain" />;
+  return (
+    <View>
+      <Pressable onPress={() => setZoomed(true)}>
+        <Image source={{ uri: source }} style={styles.image} resizeMode="contain" />
+      </Pressable>
+      <Pressable style={styles.imageEdit} onPress={onEdit} hitSlop={8}>
+        <Text style={styles.imageEditText}>{'</>'}</Text>
+      </Pressable>
+      {zoomed ? <ZoomView source={source} onClose={() => setZoomed(false)} /> : null}
+    </View>
+  );
 }
 
 /**
@@ -138,10 +221,10 @@ export function TableGrid({ text, editable, onChange, onRemove }) {
   );
 }
 
-function LineBlock({ text, attachments, onOpenLink, onChange }) {
+function LineBlock({ text, attachments, onOpenLink, onChange, onEdit }) {
   if (text.trim() === '') return <View style={styles.blank} />;
   const image = text.match(/^!\[\[([^\]|]+)(?:\|[^\]]*)?\]\]\s*$/) || text.match(/^!\[[^\]]*\]\(([^)]+)\)\s*$/);
-  if (image) return <EmbeddedImage name={image[1]} attachments={attachments} />;
+  if (image) return <EmbeddedImage name={image[1]} attachments={attachments} onEdit={onEdit} />;
   if (/^(-{3,}|\*{3,})\s*$/.test(text)) return <View style={styles.rule} />;
 
   const heading = text.match(/^(#{1,6})\s+(.*)/);
@@ -169,7 +252,7 @@ function LineBlock({ text, attachments, onOpenLink, onChange }) {
 /**
  * Shows a block the way it reads, with the markdown marks hidden.
  */
-export function RenderedBlock({ kind, text, attachments, onOpenLink, onChange }) {
+export function RenderedBlock({ kind, text, attachments, onOpenLink, onChange, onEdit }) {
   if (kind === 'meta') {
     const { properties } = parseFrontmatter(text);
     return (
@@ -186,7 +269,9 @@ export function RenderedBlock({ kind, text, attachments, onOpenLink, onChange })
   if (kind === 'code') {
     const lines = text.split('\n');
     const closed = lines.length > 1 && lines[lines.length - 1].trim().startsWith('```');
-    return <Text style={styles.codeBlock}>{lines.slice(1, closed ? -1 : undefined).join('\n')}</Text>;
+    const body = lines.slice(1, closed ? -1 : undefined);
+    const shown = body.length > 200 ? body.slice(0, 200).concat(['… ' + (body.length - 200) + ' more lines (tap to edit)']) : body;
+    return <Text style={[styles.codeBlock, { color: syntax().code }]}>{shown.join('\n')}</Text>;
   }
   if (kind === 'callout') {
     const quoted = text.split('\n').map(line => line.replace(/^>\s?/, ''));
@@ -202,7 +287,7 @@ export function RenderedBlock({ kind, text, attachments, onOpenLink, onChange })
       </View>
     );
   }
-  return <LineBlock text={text} attachments={attachments} onOpenLink={onOpenLink} onChange={onChange} />;
+  return <LineBlock text={text} attachments={attachments} onOpenLink={onOpenLink} onChange={onChange} onEdit={onEdit} />;
 }
 
 const styles = StyleSheet.create({
@@ -231,5 +316,12 @@ const styles = StyleSheet.create({
   tableHead: { backgroundColor: colors.surface },
   cell: { width: 130, minHeight: 44, paddingHorizontal: 10, color: colors.text, fontSize: 15, borderRightWidth: StyleSheet.hairlineWidth, borderRightColor: colors.border },
   tableTools: { flexDirection: 'row', flexWrap: 'wrap', gap: 16, padding: 10, backgroundColor: colors.surface },
-  toolLabel: { color: colors.accent, fontSize: 14, fontWeight: '600' }
+  toolLabel: { color: colors.accent, fontSize: 14, fontWeight: '600' },
+  imageEdit: { position: 'absolute', top: 10, right: 8, paddingHorizontal: 10, paddingVertical: 5, borderRadius: 6, backgroundColor: 'rgba(0,0,0,0.65)' },
+  imageEditText: { color: '#fff', fontSize: 13, fontFamily: 'monospace' },
+  zoomBackdrop: { flex: 1, backgroundColor: '#000', justifyContent: 'center', alignItems: 'center' },
+  zoomImage: { width: '100%', height: '100%' },
+  zoomClose: { position: 'absolute', top: 44, right: 20, width: 40, height: 40, borderRadius: 20, backgroundColor: '#222', alignItems: 'center', justifyContent: 'center' },
+  zoomCloseText: { color: '#fff', fontSize: 18 },
+  zoomHint: { position: 'absolute', bottom: 36, color: '#888', fontSize: 13 }
 });
