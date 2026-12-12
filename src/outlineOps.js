@@ -1,70 +1,84 @@
 // Moving and re-levelling headings together with everything beneath them.
 // `headings` comes from extractOutline: [{ level, title, line }], `line` counted from 0.
 
-function sectionEnd(headings, index, totalLines) {
-  for (let next = index + 1; next < headings.length; next += 1) {
-    if (headings[next].level <= headings[index].level) return headings[next].line;
-  }
-  return totalLines;
-}
-
-function previousSibling(headings, index) {
-  for (let i = index - 1; i >= 0; i -= 1) {
-    if (headings[i].level < headings[index].level) return -1;
-    if (headings[i].level === headings[index].level) return i;
-  }
-  return -1;
-}
-
-function nextSibling(headings, index, totalLines) {
-  const end = sectionEnd(headings, index, totalLines);
-  const next = headings.findIndex(heading => heading.line === end);
-  return next !== -1 && headings[next].level === headings[index].level ? next : -1;
-}
-
-function deepestLevel(headings, start, end) {
-  return Math.max(...headings.filter(heading => heading.line >= start && heading.line < end).map(heading => heading.level));
+// Index of the last heading inside a heading's section (the heading itself when it has no sub-headings).
+function lastInSection(headings, index) {
+  let last = index;
+  while (last + 1 < headings.length && headings[last + 1].level > headings[index].level) last += 1;
+  return last;
 }
 
 /**
- * Which moves are possible for a heading.
- * @returns {{up: boolean, down: boolean, left: boolean, right: boolean}}
+ * Works out where a dragged heading lands and at which level.
+ * A "gap" is a position between headings: gap n means "just before headings[n]", and
+ * gap headings.length means "after the last heading". Dropping inside the heading's own section puts it
+ * back where it was.
+ * The level can change by `shift` steps (dragging sideways), but never deeper than one level below the
+ * heading it ends up under, never past H6 for its deepest sub-heading, and never above H1.
+ * @param {Array<{level: number}>} headings - The note's headings.
+ * @param {number} index - Index of the heading being dragged.
+ * @param {number} gap - Where it is dropped.
+ * @param {number} shift - Level change from dragging sideways (negative is further out).
+ * @returns {{target: number, level: number, depth: number, same: boolean}}
  */
-export function outlineActions(totalLines, headings, index) {
-  const end = sectionEnd(headings, index, totalLines);
-  const hasPrevious = previousSibling(headings, index) !== -1;
-  return {
-    up: hasPrevious,
-    down: nextSibling(headings, index, totalLines) !== -1,
-    left: headings[index].level > 1,
-    right: hasPrevious && deepestLevel(headings, headings[index].line, end) < 6
-  };
+export function planDrop(headings, index, gap, shift) {
+  const last = lastInSection(headings, index);
+  const target = gap > index && gap <= last + 1 ? index : gap;
+  const level = headings[index].level;
+  if (target === index && shift === 0) {
+    return { target, level, depth: -1, same: true };
+  }
+  const deepest = Math.max(...headings.slice(index, last + 1).map(heading => heading.level));
+  const above = target - 1;
+  const cap = Math.min(above >= 0 ? headings[above].level + 1 : level, 6 - (deepest - level));
+  const next = Math.max(1, Math.min(level + shift, cap));
+
+  // Nesting depth the heading will have, counted the way the outline list indents it.
+  const stack = [];
+  for (let i = 0; i <= above; i += 1) {
+    if (i >= index && i <= last) continue;
+    while (stack.length > 0 && stack[stack.length - 1] >= headings[i].level) stack.pop();
+    stack.push(headings[i].level);
+  }
+  while (stack.length > 0 && stack[stack.length - 1] >= next) stack.pop();
+  return { target, level: next, depth: stack.length, same: target === index && next === level };
 }
 
 /**
- * Applies a move and returns the new note text, or null when the move is not possible.
- * up and down swap the section with its neighbour at the same level; left and right change the
- * level of the heading and every heading beneath it (so it moves out of, or into, the section above).
+ * Moves a heading (with everything beneath it) to a new position and level.
+ * @param {string} text - The note text.
+ * @param {Array<{level: number, line: number}>} headings - extractOutline(text).
+ * @param {number} index - Index of the heading being moved.
+ * @param {number} gap - Where it is dropped (see planDrop).
+ * @param {number} shift - Level change (see planDrop).
+ * @returns {string|null} The new text, or null when nothing would change.
  */
-export function moveHeading(text, headings, index, action) {
+export function dropHeading(text, headings, index, gap, shift) {
+  const plan = planDrop(headings, index, gap, shift);
+  if (plan.same) return null;
   const lines = text.split('\n');
-  const total = lines.length;
-  const can = outlineActions(total, headings, index);
-  if (!can[action]) return null;
+  const endsWithNewline = lines.length > 1 && lines[lines.length - 1] === '';
+  if (endsWithNewline) lines.pop();
+
+  const last = lastInSection(headings, index);
   const start = headings[index].line;
-  const end = sectionEnd(headings, index, total);
-  if (action === 'up') {
-    const before = headings[previousSibling(headings, index)].line;
-    return lines.slice(0, before).concat(lines.slice(start, end), lines.slice(before, start), lines.slice(end)).join('\n');
+  const end = last + 1 < headings.length ? headings[last + 1].line : lines.length;
+  const delta = plan.level - headings[index].level;
+  if (delta !== 0) {
+    for (let i = index; i <= last; i += 1) {
+      lines[headings[i].line] = lines[headings[i].line].replace(/^#{1,6}/, '#'.repeat(headings[i].level + delta));
+    }
   }
-  if (action === 'down') {
-    const neighbour = nextSibling(headings, index, total);
-    const neighbourEnd = sectionEnd(headings, neighbour, total);
-    return lines.slice(0, start).concat(lines.slice(end, neighbourEnd), lines.slice(start, end), lines.slice(neighbourEnd)).join('\n');
+  const section = lines.slice(start, end);
+  const rest = lines.slice(0, start).concat(lines.slice(end));
+  let at;
+  if (plan.target === index) {
+    at = start;
+  } else if (plan.target >= headings.length) {
+    at = rest.length;
+  } else {
+    const line = headings[plan.target].line;
+    at = line > start ? line - (end - start) : line;
   }
-  const delta = action === 'left' ? -1 : 1;
-  headings.filter(heading => heading.line >= start && heading.line < end).forEach(heading => {
-    lines[heading.line] = lines[heading.line].replace(/^#{1,6}/, '#'.repeat(heading.level + delta));
-  });
-  return lines.join('\n');
+  return rest.slice(0, at).concat(section, rest.slice(at)).join('\n') + (endsWithNewline ? '\n' : '');
 }

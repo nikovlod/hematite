@@ -11,7 +11,7 @@ import { syntax, tables } from './appearance';
 import editorHtml from './editorHtml';
 import PropertiesSheet from './PropertiesSheet';
 import OutlineScreen from './OutlineScreen';
-import { moveHeading, outlineActions } from './outlineOps';
+import { dropHeading } from './outlineOps';
 import { colors } from './theme';
 import { byPath } from './sorting';
 
@@ -279,22 +279,19 @@ export default function Editor({
 
   function buildOutlineItems(text) {
     const headings = extractOutline(text);
-    const total = text.split('\n').length;
-    const items = withDepth(headings);
-    items.forEach((item, index) => { item.can = outlineActions(total, headings, index); });
-    return items;
+    return withDepth(headings);
   }
 
   function openOutline() {
     setOutlineItems(buildOutlineItems(textRef.current));
   }
 
-  // Moves a heading (with everything under it) up or down, or out of / into the heading above it.
-  function reorderOutline(action, item) {
+  // Drops a dragged heading (with everything under it) at a new position, and maybe a new level.
+  function dropOutline(item, gap, shift) {
     const text = textRef.current;
     const headings = extractOutline(text);
     const index = headings.findIndex(heading => heading.line === item.line);
-    const next = index >= 0 ? moveHeading(text, headings, index, action) : null;
+    const next = index >= 0 ? dropHeading(text, headings, index, gap, shift) : null;
     if (next === null) {
       return;
     }
@@ -564,7 +561,7 @@ export default function Editor({
         </View>
       ) : null}
       {outlineItems ? (
-        <OutlineScreen items={outlineItems} onSelect={heading => command('goto', heading.line)} onMove={reorderOutline} onClose={() => setOutlineItems(null)} />
+        <OutlineScreen items={outlineItems} onSelect={heading => command('goto', heading.line)} onDrop={dropOutline} onClose={() => setOutlineItems(null)} />
       ) : null}
       {propsOpen ? (
         <PropertiesSheet text={textRef.current} vocab={propsVocab} onApply={applyProperties} onClose={() => setPropsOpen(false)} />
