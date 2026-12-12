@@ -1,4 +1,5 @@
 import * as FileSystem from 'expo-file-system/legacy';
+import { byName, folderOf } from './sorting';
 
 const SAF = FileSystem.StorageAccessFramework;
 const WIKILINK_PATTERN = /(\[\[[^\]]+\]\])/;
@@ -62,7 +63,6 @@ export async function listNotes(rootUri) {
   }
 
   await walk(rootUri, '');
-  const byName = (a, b) => a.name.localeCompare(b.name);
   notes.sort(byName);
   folders.sort(byName);
   return { notes, folders, attachments };
@@ -94,11 +94,22 @@ export function writeNote(uri, text) {
  * @param {string} [folderPath] - Vault-relative folder path with a trailing slash, or empty for the root.
  * @returns {Promise<{uri: string, name: string, path: string}>}
  */
-export async function createNote(directoryUri, name, folderPath = '') {
+export async function createNote(directoryUri, name, folderPath = '', text = '') {
   // octet-stream keeps the exact file name; text/* types can add their own extension.
+  // A new document is already empty, so only notes with text need a write.
   const uri = await SAF.createFileAsync(directoryUri, name + '.md', 'application/octet-stream');
-  await FileSystem.writeAsStringAsync(uri, '');
-  return { uri, name, path: folderPath + name + '.md' };
+  if (text !== '') {
+    await FileSystem.writeAsStringAsync(uri, text);
+  }
+  const savedName = createdName(uri, name);
+  return { uri, name: savedName, path: folderPath + savedName + '.md' };
+}
+
+// Android quietly adds " (1)" when a file with that name is already on disk, so the name is read
+// back from the new URI where the provider puts the path in it.
+function createdName(uri, requested) {
+  const last = documentId(uri).split('/').pop();
+  return last.endsWith('.md') ? last.slice(0, -3) : requested;
 }
 
 /**
@@ -140,12 +151,17 @@ function parentUri(rootUri, path) {
  */
 export async function renameNote(rootUri, note, newName, text) {
   const directory = parentUri(rootUri, note.path);
-  const uri = await SAF.createFileAsync(directory, newName + '.md', 'application/octet-stream');
-  await FileSystem.writeAsStringAsync(uri, text);
-  await FileSystem.deleteAsync(note.uri, { idempotent: true });
-  const slash = note.path.lastIndexOf('/');
-  const folder = slash === -1 ? '' : note.path.slice(0, slash + 1);
-  return { uri, name: newName, path: folder + newName + '.md' };
+  const folder = folderOf(note.path);
+  let source = note;
+  if (newName.toLowerCase() === note.name.toLowerCase()) {
+    // A change of letter case only: storage that ignores case would see the same name and add " (1)",
+    // so the note goes through a temporary name first.
+    source = await createNote(directory, newName + ' ~' + Date.now(), folder, text);
+    await FileSystem.deleteAsync(note.uri, { idempotent: true });
+  }
+  const created = await createNote(directory, newName, folder, text);
+  await FileSystem.deleteAsync(source.uri, { idempotent: true });
+  return created;
 }
 
 /**
@@ -178,8 +194,7 @@ export function makeFolder(parentUri, name) {
 export async function moveNote(rootUri, note, destination, text) {
   const directoryUri = destination ? destination.uri : rootUri;
   const folderPath = destination ? destination.path + '/' : '';
-  const created = await createNote(directoryUri, note.name, folderPath);
-  await FileSystem.writeAsStringAsync(created.uri, text);
+  const created = await createNote(directoryUri, note.name, folderPath, text);
   await FileSystem.deleteAsync(note.uri, { idempotent: true });
   return created;
 }
