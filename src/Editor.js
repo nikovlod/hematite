@@ -320,13 +320,14 @@ export default function Editor({
     send({ type: 'readOnly', value: next === 'read' });
   }
 
-  // Puts the cursor (and the keyboard) in the note. Android can ignore the first request while another
-  // field is closing, so if the keyboard is still not up a moment later it asks again.
-  function focusEditor(attempt = 0) {
+  // Puts the keyboard in the note. With toEnd the cursor also goes to the end of the text, ready to type
+  // after the last line. Android can ignore the first request while another field is closing, so if the
+  // keyboard is still not up a moment later it asks again (without moving the cursor a second time).
+  function focusEditor(attempt = 0, toEnd = false) {
     if (webRef.current && webRef.current.requestFocus) {
       webRef.current.requestFocus();
     }
-    command('focus');
+    command(toEnd ? 'focusEnd' : 'focus');
     if (attempt < 4) {
       setTimeout(() => {
         if (webRef.current && !Keyboard.isVisible()) {
@@ -347,10 +348,10 @@ export default function Editor({
     committingRef.current = true;
     const name = draftName.trim();
     if (continueTyping) {
-      focusEditor();
+      focusEditor(0, true);
       setTimeout(() => {
         setRenaming(false);
-        setTimeout(focusEditor, 120);
+        setTimeout(() => focusEditor(), 120);
       }, 80);
     } else {
       setRenaming(false);
@@ -374,7 +375,7 @@ export default function Editor({
     await flush();
     if (await onRename(draftName.trim())) {
       setPanel(null);
-      setTimeout(focusEditor, 0);
+      setTimeout(() => focusEditor(0, true), 0);
     }
   }
 
