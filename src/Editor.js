@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Alert, AppState, KeyboardAvoidingView, Linking, Pressable, ScrollView, StyleSheet, Text, TextInput, View
+  Alert, AppState, Keyboard, KeyboardAvoidingView, Linking, Pressable, ScrollView, StyleSheet, Text, TextInput, View
 } from 'react-native';
 import { WebView } from 'react-native-webview';
 import * as FileSystem from 'expo-file-system/legacy';
@@ -11,8 +11,9 @@ import { syntax, tables } from './appearance';
 import editorHtml from './editorHtml';
 import PropertiesSheet from './PropertiesSheet';
 import OutlineScreen from './OutlineScreen';
-import { moveHeading, outlineActions } from './outlineOps';
+import { dropHeading } from './outlineOps';
 import { colors } from './theme';
+import { byPath } from './sorting';
 
 const SAVE_DELAY_MS = 2500;
 const CALLOUT_TYPES = ['note', 'info', 'tip', 'success', 'warning', 'danger', 'quote'];
@@ -114,11 +115,12 @@ export default function Editor({
     }
     dirtyRef.current = false;
     const text = textRef.current;
+    const target = noteRef.current; // Renaming keeps the editor open, so the file is read at save time.
     try {
       // After a shorter save the file is checked, because some Android versions leave the old tail behind.
-      const replacement = await saveNoteText(vaultUriRef.current, noteRef.current, text, text.length < lengthRef.current);
+      const replacement = await saveNoteText(vaultUriRef.current, target, text, text.length < lengthRef.current);
       lengthRef.current = text.length;
-      onSavedRef.current(note.uri, text);
+      onSavedRef.current(target.uri, text);
       if (replacement) {
         replacedRef.current(replacement, text);
       }
@@ -128,7 +130,7 @@ export default function Editor({
       saveDot.set(true); // the dot only appears if saving fails
       console.warn('Hematite: save failed', error);
     }
-  }, [note.uri, saveDot]);
+  }, [saveDot]);
 
   function persist() {
     dirtyRef.current = true;
@@ -277,22 +279,19 @@ export default function Editor({
 
   function buildOutlineItems(text) {
     const headings = extractOutline(text);
-    const total = text.split('\n').length;
-    const items = withDepth(headings);
-    items.forEach((item, index) => { item.can = outlineActions(total, headings, index); });
-    return items;
+    return withDepth(headings);
   }
 
   function openOutline() {
     setOutlineItems(buildOutlineItems(textRef.current));
   }
 
-  // Moves a heading (with everything under it) up or down, or out of / into the heading above it.
-  function reorderOutline(action, item) {
+  // Drops a dragged heading (with everything under it) at a new position, and maybe a new level.
+  function dropOutline(item, gap, shift) {
     const text = textRef.current;
     const headings = extractOutline(text);
     const index = headings.findIndex(heading => heading.line === item.line);
-    const next = index >= 0 ? moveHeading(text, headings, index, action) : null;
+    const next = index >= 0 ? dropHeading(text, headings, index, gap, shift) : null;
     if (next === null) {
       return;
     }
@@ -310,8 +309,8 @@ export default function Editor({
   }
 
   const backlinks = useMemo(
-    () => (panel === 'links' ? findBacklinks(note.name, files) : []),
-    [panel, note.name, files, indexVersion]
+    () => (panel === 'links' ? findBacklinks(note, files) : []),
+    [panel, note.name, note.path, files, indexVersion]
   );
   const outline = useMemo(() => (panel === 'outline' ? withDepth(extractOutline(textRef.current)) : []), [panel]);
 
@@ -321,25 +320,62 @@ export default function Editor({
     send({ type: 'readOnly', value: next === 'read' });
   }
 
+  // Puts the keyboard in the note. With toEnd the cursor also goes to the end of the text, ready to type
+  // after the last line. Android can ignore the first request while another field is closing, so if the
+  // keyboard is still not up a moment later it asks again (without moving the cursor a second time).
+  function focusEditor(attempt = 0, toEnd = false) {
+    if (webRef.current && webRef.current.requestFocus) {
+      webRef.current.requestFocus();
+    }
+    command(toEnd ? 'focusEnd' : 'focus');
+    if (attempt < 4) {
+      setTimeout(() => {
+        if (webRef.current && !Keyboard.isVisible()) {
+          focusEditor(attempt + 1);
+        }
+      }, 120);
+    }
+  }
+
   // Tapping the title edits the name in place; Enter or tapping away saves it.
-  async function commitTitle() {
+  // Enter moves the cursor into the note straight away, so you can keep typing while the rename finishes.
+  // The name field is removed a moment later, after the note has taken over the keyboard; focus is then
+  // checked once more in case Android dropped the first hand-off.
+  async function commitTitle(event, continueTyping = false) {
     if (committingRef.current) {
       return;
     }
     committingRef.current = true;
     const name = draftName.trim();
-    setRenaming(false);
-    if (name && name !== note.name) {
-      await flush();
-      await onRename(name);
+    if (continueTyping) {
+      focusEditor(0, true);
+      setTimeout(() => {
+        setRenaming(false);
+        setTimeout(() => focusEditor(), 120);
+      }, 80);
+    } else {
+      setRenaming(false);
     }
-    committingRef.current = false;
+    try {
+      if (name && name !== note.name) {
+        await flush();
+        const typed = textRef.current;
+        await onRename(name);
+        if (textRef.current !== typed) {
+          persist(); // Typed while the rename was running; saved to the renamed file.
+        }
+      }
+    } finally {
+      committingRef.current = false;
+    }
   }
 
+  // The menu's Rename waits for the result, since a refused name keeps the field open to try again.
   async function submitRename() {
     await flush();
     if (await onRename(draftName.trim())) {
       setPanel(null);
+      setTimeout(() => focusEditor(0, true), 0);
     }
   }
 
@@ -376,8 +412,9 @@ export default function Editor({
             style={styles.titleInput}
             value={draftName}
             onChangeText={setDraftName}
-            onSubmitEditing={commitTitle}
+            onSubmitEditing={event => commitTitle(event, true)}
             onBlur={commitTitle}
+            submitBehavior="submit"
             autoFocus
             selectTextOnFocus
             returnKeyType="done"
@@ -445,7 +482,7 @@ export default function Editor({
           {panel === 'move' ? (
             <ScrollView style={styles.list}>
               <Pressable onPress={() => moveTo(null)}><Text style={styles.listItem}>Vault root</Text></Pressable>
-              {folders.slice().sort((a, b) => a.path.localeCompare(b.path)).map(folder => (
+              {folders.slice().sort(byPath).map(folder => (
                 <Pressable key={folder.uri} onPress={() => moveTo(folder)}>
                   <Text style={styles.listItem}>{folder.path}</Text>
                 </Pressable>
@@ -549,7 +586,7 @@ export default function Editor({
         </View>
       ) : null}
       {outlineItems ? (
-        <OutlineScreen items={outlineItems} onSelect={heading => command('goto', heading.line)} onMove={reorderOutline} onClose={() => setOutlineItems(null)} />
+        <OutlineScreen items={outlineItems} onSelect={heading => command('goto', heading.line)} onDrop={dropOutline} onClose={() => setOutlineItems(null)} />
       ) : null}
       {propsOpen ? (
         <PropertiesSheet text={textRef.current} vocab={propsVocab} onApply={applyProperties} onClose={() => setPropsOpen(false)} />

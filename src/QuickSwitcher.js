@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { FlatList, KeyboardAvoidingView, Modal, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { colors } from './theme';
+import { compareText } from './sorting';
 
 const BOUNDARY = ' -_/.';
 
@@ -41,7 +42,7 @@ function rank(files, query, favorites, recent) {
     const boost = (favorites.includes(file.path) ? 30 : 0) + Math.max(0, 15 - recent.indexOf(file.path));
     scored.push({ file, value: best + (recent.indexOf(file.path) >= 0 ? boost : boost - 15) });
   });
-  return scored.sort((a, b) => b.value - a.value || a.file.name.localeCompare(b.file.name)).slice(0, 40).map(entry => entry.file);
+  return scored.sort((a, b) => b.value - a.value || compareText(a.file.name, b.file.name)).slice(0, 40).map(entry => entry.file);
 }
 
 /**
@@ -52,7 +53,8 @@ export default function QuickSwitcher({ files, favorites, recent, onChoose, onCr
   const [query, setQuery] = useState('');
   const results = useMemo(() => rank(files, query, favorites, recent), [files, query, favorites, recent]);
   const typed = query.trim();
-  const exact = files.some(file => file.name.toLowerCase() === typed.toLowerCase());
+  // New notes go in the vault root, so only a root note with that name blocks creating one.
+  const exact = files.some(file => file.path.toLowerCase() === typed.toLowerCase() + '.md');
 
   return (
     <Modal visible animationType="fade" statusBarTranslucent onRequestClose={onClose}>

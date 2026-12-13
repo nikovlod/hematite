@@ -883,6 +883,11 @@ const commands = {
   tableAddCol: view => tableOp(view, 'tableAddCol'),
   tableDelCol: view => tableOp(view, 'tableDelCol'),
   focus: view => view.focus(),
+  // Puts the cursor at the very end of the note, ready to type after the last line.
+  focusEnd: view => {
+    const end = view.state.doc.length;
+    view.dispatch({ selection: { anchor: end }, effects: EditorView.scrollIntoView(end, { y: 'end', yMargin: 24 }) });
+  },
   // Replaces the whole note as one undoable change, touching only the part that differs.
   replaceDoc: (view, arg) => {
     const old = view.state.doc.toString();

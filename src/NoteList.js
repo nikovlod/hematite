@@ -2,6 +2,7 @@ import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'r
 import { Alert, FlatList, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { listTags, searchTag, searchVault } from './notesIndex';
 import { colors } from './theme';
+import { byName, byPath } from './sorting';
 
 const ROW_HEIGHT = 54;
 
@@ -27,7 +28,7 @@ function buildRows(files, folders, expanded) {
     if (!children) {
       return;
     }
-    children.folders.sort((a, b) => a.name.localeCompare(b.name));
+    children.folders.sort(byName);
     children.folders.forEach(folder => {
       const open = expanded.has(folder.path);
       rows.push({ key: folder.uri, kind: 'folder', depth, item: folder, open });
@@ -252,7 +253,7 @@ export default function NoteList({ files, folders, indexVersion, hasVault, onOpe
           {moving ? (
             <ScrollView style={styles.destinations}>
               <Pressable onPress={() => moveSelected(null)}><Text style={styles.destItem}>Vault root</Text></Pressable>
-              {folders.slice().sort((a, b) => a.path.localeCompare(b.path)).map(folder => (
+              {folders.slice().sort(byPath).map(folder => (
                 <Pressable key={folder.uri} onPress={() => moveSelected(folder)}>
                   <Text style={styles.destItem}>{folder.path}</Text>
                 </Pressable>
@@ -410,7 +411,7 @@ export default function NoteList({ files, folders, indexVersion, hasVault, onOpe
             <View style={styles.sheet}>
               <Text style={styles.sheetTitle} numberOfLines={1}>Move “{moveFolderFor.name}” to</Text>
               <ScrollView style={styles.sheetList}>
-                {[null].concat(folders.filter(item => item.path !== moveFolderFor.path && !item.path.startsWith(moveFolderFor.path + '/')).sort((a, b) => a.path.localeCompare(b.path))).map(destination => (
+                {[null].concat(folders.filter(item => item.path !== moveFolderFor.path && !item.path.startsWith(moveFolderFor.path + '/')).sort(byPath)).map(destination => (
                   <Pressable key={destination ? destination.uri : 'root'} style={styles.sheetRow} onPress={() => { onMoveFolder(moveFolderFor, destination); setMoveFolderFor(null); }}>
                     <Text style={styles.sheetText}>{destination ? destination.path : 'Vault root'}</Text>
                   </Pressable>

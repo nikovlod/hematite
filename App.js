@@ -6,7 +6,8 @@ import { colors } from './src/theme';
 import { loadSnapshot, saveSnapshot } from './src/storage';
 import { pickVault, listNotes, readNote, createNote, renameNote, deleteNote, makeFolder, moveNote, saveImage, vaultName, copyFolderTo } from './src/vault';
 import * as ImagePicker from 'expo-image-picker';
-import { buildIndex, clearIndex, indexNote, removeFromIndex, rewriteLinks } from './src/notesIndex';
+import { buildIndex, clearIndex, indexNote, removeFromIndex, resolveLink, rewriteLinks } from './src/notesIndex';
+import { byName, folderOf, insertByName } from './src/sorting';
 import { applySyntax, applyTables } from './src/appearance';
 import Settings from './src/Settings';
 import QuickSwitcher from './src/QuickSwitcher';
@@ -15,6 +16,12 @@ import Editor from './src/Editor';
 
 const pushRecent = (list, path) => [path].concat(list.filter(item => item !== path)).slice(0, 20);
 const remapPath = (list, from, to) => list.map(path => (path === from ? to : path));
+const SNAPSHOT_DELAY_MS = 600;
+let editorSessions = 0;
+// Each opened note gets an editor session. Renaming or moving the note keeps it, so the editor (and the
+// keyboard) stays put instead of reloading.
+// The id is unique across launches, because the open note's id is kept in the snapshot.
+const newSession = () => 'note-' + Date.now().toString(36) + '-' + (editorSessions += 1);
 
 function Main() {
   const insets = useSafeAreaInsets();
@@ -26,13 +33,28 @@ function Main() {
   const [searchRequest, setSearchRequest] = useState(null);
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const snapshotRef = useRef(null);
+  const snapshotTimer = useRef(null);
+
+  // The snapshot holds the whole file list, so writing it after every change is slow in a big vault.
+  // Changes are batched into one write shortly after, and written at once when the app goes to the background.
+  const persistSoon = useCallback(() => {
+    clearTimeout(snapshotTimer.current);
+    snapshotTimer.current = setTimeout(() => saveSnapshot(snapshotRef.current), SNAPSHOT_DELAY_MS);
+  }, []);
+
+  const persistNow = useCallback(() => {
+    clearTimeout(snapshotTimer.current);
+    if (snapshotRef.current) {
+      saveSnapshot(snapshotRef.current);
+    }
+  }, []);
 
   const update = useCallback(patch => {
     const next = Object.assign({}, snapshotRef.current, patch);
     snapshotRef.current = next;
     setSnapshot(next);
-    saveSnapshot(next);
-  }, []);
+    persistSoon();
+  }, [persistSoon]);
 
   function showNotice(message) {
     setNotice(message);
@@ -58,6 +80,9 @@ function Main() {
       const saved = await loadSnapshot();
       if (saved.vaultUri && !saved.vaults.some(vault => vault.uri === saved.vaultUri)) {
         saved.vaults = saved.vaults.concat([{ uri: saved.vaultUri, name: vaultName(saved.vaultUri) }]);
+      }
+      if (saved.lastNote && !saved.lastNote.session) {
+        saved.lastNote.session = newSession();
       }
       applySyntax(saved.settings.syntax);
       applyTables(saved.settings.tables);
@@ -98,8 +123,8 @@ function Main() {
 
   useEffect(() => {
     const subscription = AppState.addEventListener('change', state => {
-      if (state !== 'active' && snapshotRef.current) {
-        saveSnapshot(snapshotRef.current);
+      if (state !== 'active') {
+        persistNow();
       }
     });
     return () => subscription.remove();
@@ -179,7 +204,9 @@ function Main() {
     try {
       const text = await readNote(file.uri);
       indexNote(file.uri, text);
-      update({ lastNote: { uri: file.uri, name: file.name, path: file.path, text }, recent: pushRecent(snapshotRef.current.recent, file.path) });
+      const open = snapshotRef.current.lastNote;
+      const session = open && open.uri === file.uri && open.session ? open.session : newSession();
+      update({ lastNote: { uri: file.uri, name: file.name, path: file.path, text, session }, recent: pushRecent(snapshotRef.current.recent, file.path) });
       setJump(snippet ? { uri: file.uri, line: snippet.line, col: snippet.col, length: snippet.length, term: snippet.match } : null);
       setScreen('editor');
     } catch (error) {
@@ -188,11 +215,16 @@ function Main() {
   }
 
   async function createAndOpen(name, folder) {
-    const current = snapshotRef.current;
+    const folderPath = folder ? folder.path + '/' : '';
+    const existing = snapshotRef.current.files.find(file => file.path.toLowerCase() === (folderPath + name + '.md').toLowerCase());
+    if (existing) {
+      openNote(existing);
+      return;
+    }
     try {
-      const created = await createNote(folder ? folder.uri : current.vaultUri, name, folder ? folder.path + '/' : '');
-      const files = current.files.concat([created]).sort((a, b) => a.name.localeCompare(b.name));
-      update({ files, lastNote: Object.assign({ text: '' }, created), recent: pushRecent(snapshotRef.current.recent, created.path) });
+      const created = await createNote(folder ? folder.uri : snapshotRef.current.vaultUri, name, folderPath);
+      const current = snapshotRef.current;
+      update({ files: insertByName(current.files, created), lastNote: Object.assign({ text: '', session: newSession() }, created), recent: pushRecent(current.recent, created.path) });
       setScreen('editor');
     } catch (error) {
       showNotice('Could not create ' + name);
@@ -200,10 +232,11 @@ function Main() {
   }
 
   function newNote(folder) {
-    const taken = snapshotRef.current.files.map(file => file.name);
+    const folderPath = folder ? folder.path + '/' : '';
+    const taken = new Set(snapshotRef.current.files.filter(file => folderOf(file.path) === folderPath).map(file => file.name.toLowerCase()));
     let name = 'Untitled';
     let counter = 1;
-    while (taken.includes(name)) {
+    while (taken.has(name.toLowerCase())) {
       name = 'Untitled ' + counter;
       counter += 1;
     }
@@ -211,12 +244,22 @@ function Main() {
   }
 
   function openLink(target) {
-    const match = snapshotRef.current.files.find(file => file.name.toLowerCase() === target.toLowerCase());
+    const current = snapshotRef.current;
+    const match = resolveLink(target, current.files, current.lastNote ? current.lastNote.path : '');
     if (match) {
       openNote(match);
-    } else {
-      createAndOpen(target);
+      return;
     }
+    // A link with a folder ("Projects/Plan") creates the note in that folder when it exists.
+    const clean = target.trim().replace(/\.md$/i, '');
+    const slash = clean.lastIndexOf('/');
+    const folder = slash === -1 ? null : current.folders.find(item => item.path.toLowerCase() === clean.slice(0, slash).toLowerCase()) || null;
+    const name = clean.slice(slash + 1);
+    if (name === '' || /[\\:*?"<>|]/.test(name)) {
+      showNotice('Cannot create a note named ' + clean);
+      return;
+    }
+    createAndOpen(name, folder);
   }
 
   function handleSaved(uri, text) {
@@ -244,8 +287,9 @@ function Main() {
       const moved = await moveNote(current.vaultUri, note, destination, note.text);
       removeFromIndex(note.uri);
       indexNote(moved.uri, note.text);
-      const files = current.files.filter(file => file.uri !== note.uri).concat([moved]).sort((a, b) => a.name.localeCompare(b.name));
-      update({ files, lastNote: Object.assign({ text: note.text }, moved), favorites: remapPath(current.favorites, note.path, moved.path), recent: remapPath(current.recent, note.path, moved.path) });
+      const latest = snapshotRef.current;
+      const files = insertByName(latest.files.filter(file => file.uri !== note.uri), moved);
+      update({ files, lastNote: Object.assign({}, note, moved), favorites: remapPath(latest.favorites, note.path, moved.path), recent: remapPath(latest.recent, note.path, moved.path) });
       return true;
     } catch (error) {
       showNotice('Could not move ' + note.name);
@@ -338,7 +382,7 @@ function Main() {
         indexNote(created.uri, text);
         files = files.filter(file => file.uri !== note.uri).concat([created]);
         if (lastNote && lastNote.uri === note.uri) {
-          lastNote = Object.assign({ text }, created);
+          lastNote = Object.assign({}, lastNote, created, { text });
         }
         moved += 1;
         favorites = remapPath(favorites, note.path, created.path);
@@ -347,14 +391,14 @@ function Main() {
         skipped += 1;
       }
     }
-    files = files.slice().sort((a, b) => a.name.localeCompare(b.name));
+    files = files.slice().sort(byName);
     update({ files, lastNote, favorites, recent });
     showNotice('Moved ' + moved + (moved === 1 ? ' note' : ' notes') + (skipped > 0 ? ' · ' + skipped + ' skipped' : ''));
   }
 
   async function deleteNotes(uris) {
     const gone = new Set();
-    for (const uri of uris) {
+    await Promise.all(uris.map(async uri => {
       try {
         await deleteNote(uri);
         removeFromIndex(uri);
@@ -362,7 +406,7 @@ function Main() {
       } catch (error) {
         console.warn('Hematite: could not delete', uri, error);
       }
-    }
+    }));
     const current = snapshotRef.current;
     update({
       files: current.files.filter(file => !gone.has(file.uri)),
@@ -469,7 +513,7 @@ function Main() {
 
   function openTag(tag) {
     setSnapshot(snapshotRef.current);
-    saveSnapshot(snapshotRef.current);
+    persistNow();
     setJump(null);
     setSearchRequest({ text: '#' + tag });
     setScreen('list');
@@ -491,25 +535,23 @@ function Main() {
     if (newName === note.name) {
       return true;
     }
-    if (current.files.some(file => file.name.toLowerCase() === newName.toLowerCase())) {
-      showNotice('A note named ' + newName + ' already exists.');
+    // Notes in different folders may share a name; only the same folder must be unique.
+    const newPath = folderOf(note.path) + newName + '.md';
+    if (current.files.some(file => file.uri !== note.uri && file.path.toLowerCase() === newPath.toLowerCase())) {
+      showNotice('This folder already has a note named ' + newName + '.');
       return false;
     }
     try {
       const renamed = await renameNote(current.vaultUri, note, newName, note.text);
-      const others = current.files.filter(file => file.uri !== note.uri);
-      const { changed, replaced } = await rewriteLinks(note.name, newName, others, current.vaultUri);
       removeFromIndex(note.uri);
       indexNote(renamed.uri, note.text);
-      const swapped = others.map(file => {
-        const swap = replaced.find(item => item.from === file.uri);
-        return swap ? Object.assign({}, file, { uri: swap.to }) : file;
-      });
-      const files = swapped.concat([renamed]).sort((a, b) => a.name.localeCompare(b.name));
-      update({ files, lastNote: Object.assign({ text: note.text }, renamed), favorites: remapPath(current.favorites, note.path, renamed.path), recent: remapPath(current.recent, note.path, renamed.path) });
-      if (changed > 0) {
-        showNotice('Renamed and updated links in ' + changed + ' notes');
-      }
+      const latest = snapshotRef.current;
+      const oldFiles = latest.files;
+      const files = insertByName(oldFiles.filter(file => file.uri !== note.uri), renamed);
+      const open = latest.lastNote && latest.lastNote.uri === note.uri ? Object.assign({}, latest.lastNote, renamed) : latest.lastNote;
+      update({ files, lastNote: open, favorites: remapPath(latest.favorites, note.path, renamed.path), recent: remapPath(latest.recent, note.path, renamed.path) });
+      // Links in other notes are updated after the rename shows, so the editor is not kept waiting.
+      updateLinks(note, renamed, oldFiles, files);
       return true;
     } catch (error) {
       showNotice('Could not rename ' + note.name);
@@ -517,15 +559,36 @@ function Main() {
     }
   }
 
+  async function updateLinks(before, after, oldFiles, newFiles) {
+    try {
+      const { changed, replaced } = await rewriteLinks(before, after, oldFiles, newFiles, snapshotRef.current.vaultUri);
+      if (replaced.length > 0) {
+        const swaps = new Map(replaced.map(item => [item.from, item.to]));
+        const latest = snapshotRef.current;
+        update({ files: latest.files.map(file => (swaps.has(file.uri) ? Object.assign({}, file, { uri: swaps.get(file.uri) }) : file)) });
+      }
+      if (changed > 0) {
+        showNotice('Renamed and updated links in ' + changed + (changed === 1 ? ' note' : ' notes'));
+      }
+    } catch (error) {
+      showNotice('Renamed, but some links could not be updated');
+    }
+  }
+
   async function deleteCurrent() {
     const current = snapshotRef.current;
     const note = current.lastNote;
+    const file = current.files.find(item => item.uri === note.uri);
+    // The note leaves the screen straight away; it comes back if the file could not be deleted.
+    update({ files: current.files.filter(item => item.uri !== note.uri), lastNote: null });
+    setScreen('list');
     try {
       await deleteNote(note.uri);
       removeFromIndex(note.uri);
-      update({ files: current.files.filter(file => file.uri !== note.uri), lastNote: null });
-      setScreen('list');
     } catch (error) {
+      if (file) {
+        update({ files: insertByName(snapshotRef.current.files, file) });
+      }
       showNotice('Could not delete ' + note.name);
     }
   }
@@ -549,7 +612,7 @@ function Main() {
         />
       ) : screen === 'editor' && snapshot.lastNote ? (
         <Editor
-          key={snapshot.lastNote.path}
+          key={snapshot.lastNote.session || snapshot.lastNote.path}
           note={snapshot.lastNote}
           files={snapshot.files}
           attachments={snapshot.attachments}
@@ -565,7 +628,7 @@ function Main() {
           onOpenTag={openTag}
           onOpenLink={openLink}
           onOpenNote={openNote}
-          onShowList={() => { setSnapshot(snapshotRef.current); saveSnapshot(snapshotRef.current); setJump(null); setScreen('list'); }}
+          onShowList={() => { setSnapshot(snapshotRef.current); persistNow(); setJump(null); setScreen('list'); }}
           onRename={renameCurrent}
           onDelete={deleteCurrent}
           onMove={moveCurrent}
