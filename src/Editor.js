@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Alert, AppState, KeyboardAvoidingView, Linking, Pressable, ScrollView, StyleSheet, Text, TextInput, View
+  Alert, AppState, Keyboard, KeyboardAvoidingView, Linking, Pressable, ScrollView, StyleSheet, Text, TextInput, View
 } from 'react-native';
 import { WebView } from 'react-native-webview';
 import * as FileSystem from 'expo-file-system/legacy';
@@ -320,37 +320,55 @@ export default function Editor({
     send({ type: 'readOnly', value: next === 'read' });
   }
 
-  // Puts the cursor (and the keyboard) back in the note.
-  function focusEditor() {
+  // Puts the cursor (and the keyboard) in the note. Android can ignore the first request while another
+  // field is closing, so if the keyboard is still not up a moment later it asks again.
+  function focusEditor(attempt = 0) {
     if (webRef.current && webRef.current.requestFocus) {
       webRef.current.requestFocus();
     }
     command('focus');
+    if (attempt < 4) {
+      setTimeout(() => {
+        if (webRef.current && !Keyboard.isVisible()) {
+          focusEditor(attempt + 1);
+        }
+      }, 120);
+    }
+  }
+
+  // Hands the keyboard over once the name field has gone from the screen.
+  function continueInNote() {
+    setTimeout(focusEditor, 0);
   }
 
   // Tapping the title edits the name in place; Enter or tapping away saves it.
-  // Enter carries on into the note, so you can keep typing.
+  // Enter carries on into the note, so you can keep typing. The name field stays on screen (keeping the
+  // keyboard up) until the rename is done, and only then hands the keyboard to the note.
   async function commitTitle(event, continueTyping = false) {
     if (committingRef.current) {
       return;
     }
     committingRef.current = true;
     const name = draftName.trim();
-    setRenaming(false);
-    if (continueTyping) {
-      focusEditor();
+    try {
+      if (name && name !== note.name) {
+        await flush();
+        await onRename(name);
+      }
+    } finally {
+      setRenaming(false);
+      committingRef.current = false;
+      if (continueTyping) {
+        continueInNote();
+      }
     }
-    if (name && name !== note.name) {
-      await flush();
-      await onRename(name);
-    }
-    committingRef.current = false;
   }
 
   async function submitRename() {
     await flush();
     if (await onRename(draftName.trim())) {
       setPanel(null);
+      continueInNote();
     }
   }
 
