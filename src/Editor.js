@@ -336,39 +336,45 @@ export default function Editor({
     }
   }
 
-  // Hands the keyboard over once the name field has gone from the screen.
-  function continueInNote() {
-    setTimeout(focusEditor, 0);
-  }
-
   // Tapping the title edits the name in place; Enter or tapping away saves it.
-  // Enter carries on into the note, so you can keep typing. The name field stays on screen (keeping the
-  // keyboard up) until the rename is done, and only then hands the keyboard to the note.
+  // Enter moves the cursor into the note straight away, so you can keep typing while the rename finishes.
+  // The name field is removed a moment later, after the note has taken over the keyboard; focus is then
+  // checked once more in case Android dropped the first hand-off.
   async function commitTitle(event, continueTyping = false) {
     if (committingRef.current) {
       return;
     }
     committingRef.current = true;
     const name = draftName.trim();
+    if (continueTyping) {
+      focusEditor();
+      setTimeout(() => {
+        setRenaming(false);
+        setTimeout(focusEditor, 120);
+      }, 80);
+    } else {
+      setRenaming(false);
+    }
     try {
       if (name && name !== note.name) {
         await flush();
+        const typed = textRef.current;
         await onRename(name);
+        if (textRef.current !== typed) {
+          persist(); // Typed while the rename was running; saved to the renamed file.
+        }
       }
     } finally {
-      setRenaming(false);
       committingRef.current = false;
-      if (continueTyping) {
-        continueInNote();
-      }
     }
   }
 
+  // The menu's Rename waits for the result, since a refused name keeps the field open to try again.
   async function submitRename() {
     await flush();
     if (await onRename(draftName.trim())) {
       setPanel(null);
-      continueInNote();
+      setTimeout(focusEditor, 0);
     }
   }
 
