@@ -28,7 +28,7 @@ let jumpHighlight = false;
 const DEFAULT_KEYS = ['tags', 'aliases', 'cssclasses', 'created', 'modified', 'date', 'title', 'author', 'status', 'type', 'source', 'url', 'description'];
 let vocab = { tags: [], keys: DEFAULT_KEYS, values: {} };
 const mergeKeys = keys => Array.from(new Set(keys.concat(DEFAULT_KEYS)));
-const NO_FOCUS = new Set(['replaceDoc', 'setProperties', 'flowchart', 'goto', 'gotoMatch', 'find', 'findNext', 'findPrev', 'findClose', 'replaceOne', 'replaceAll']);
+const NO_FOCUS = new Set(['blur', 'replaceDoc', 'setProperties', 'flowchart', 'goto', 'gotoMatch', 'find', 'findNext', 'findPrev', 'findClose', 'replaceOne', 'replaceAll']);
 
 // ---------- which lines show their markdown marks ----------
 function activeLines(state) {
@@ -883,6 +883,7 @@ const commands = {
   tableAddCol: view => tableOp(view, 'tableAddCol'),
   tableDelCol: view => tableOp(view, 'tableDelCol'),
   focus: view => view.focus(),
+  blur: view => view.contentDOM.blur(),
   // Puts the cursor at the very end of the note, ready to type after the last line.
   focusEnd: view => {
     const end = view.state.doc.length;
@@ -1020,11 +1021,9 @@ function openTarget(hit) {
 let changeTimer = null;
 let contextTimer = null;
 
-const view = new EditorView({
-  parent: document.getElementById('editor'),
-  state: EditorState.create({
-    doc: '',
-    extensions: [
+let docId = null; // which note the editor is showing; sent with every change so stale ones can be ignored
+
+const extensions = [
       history(),
       EditorView.lineWrapping,
       markdown({ base: markdownLanguage }),
@@ -1076,7 +1075,8 @@ const view = new EditorView({
         }
         if (update.docChanged) {
           clearTimeout(changeTimer);
-          changeTimer = setTimeout(() => post({ type: 'change', text: update.view.state.doc.toString() }), 120);
+          const id = docId;
+          changeTimer = setTimeout(() => post({ type: 'change', id, text: update.view.state.doc.toString() }), 120);
         }
         if (update.docChanged || update.selectionSet) {
           clearTimeout(contextTimer);
@@ -1087,8 +1087,11 @@ const view = new EditorView({
           }, 100);
         }
       })
-    ]
-  })
+];
+
+const view = new EditorView({
+  parent: document.getElementById('editor'),
+  state: EditorState.create({ doc: '', extensions })
 });
 
 function setDoc(text) {
@@ -1106,9 +1109,16 @@ function applyTheme(theme) {
 window.__recv = raw => {
   const message = JSON.parse(raw);
   if (message.type === 'init') {
+    // Also used to switch to another note: a fresh state gives it its own undo history and cursor, so
+    // undo can never bring back the previous note's text.
+    clearTimeout(changeTimer);
     applyTheme(message.theme);
     fileNames = message.files;
-    setDoc(message.text);
+    docId = message.id;
+    readOnly = false;
+    view.setState(EditorState.create({ doc: message.text, extensions }));
+    view.scrollDOM.scrollTop = 0;
+    post({ type: 'opened', id: message.id });
   } else if (message.type === 'setText') {
     if (view.state.doc.toString() !== message.text) setDoc(message.text);
   } else if (message.type === 'files') {

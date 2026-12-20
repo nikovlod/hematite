@@ -34,6 +34,7 @@ function Main() {
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const snapshotRef = useRef(null);
   const snapshotTimer = useRef(null);
+  const shownNote = useRef(null);
 
   // The snapshot holds the whole file list, so writing it after every change is slow in a big vault.
   // Changes are batched into one write shortly after, and written at once when the app goes to the background.
@@ -496,18 +497,16 @@ function Main() {
     relocateFolder(folder, destination, folder.name);
   }
 
-  // The open note was rewritten as a fresh file (see saveNoteText). The editor stays open and keeps its place.
-  function replaceFile(created, text) {
+  // A note was rewritten as a fresh file (see saveNoteText). The editor stays open and keeps its place.
+  // `oldUri` is the file that was replaced; it may be the note that was open just before the current one.
+  function replaceFile(created, text, oldUri) {
     const current = snapshotRef.current;
-    const old = current.lastNote;
-    if (!old) {
-      return;
-    }
-    removeFromIndex(old.uri);
+    removeFromIndex(oldUri);
     indexNote(created.uri, text);
+    const open = current.lastNote && current.lastNote.uri === oldUri ? Object.assign({}, current.lastNote, { uri: created.uri, text }) : current.lastNote;
     update({
-      files: current.files.map(file => (file.uri === old.uri ? Object.assign({}, file, { uri: created.uri }) : file)),
-      lastNote: Object.assign({}, old, { uri: created.uri, text })
+      files: current.files.map(file => (file.uri === oldUri ? Object.assign({}, file, { uri: created.uri }) : file)),
+      lastNote: open
     });
   }
 
@@ -597,6 +596,16 @@ function Main() {
     return null;
   }
 
+  // The last note shown is kept after it is deleted, so the editor stays mounted (hidden) for the next one.
+  if (snapshot.lastNote) {
+    if (!snapshot.lastNote.session) {
+      snapshot.lastNote.session = newSession(); // notes saved by older versions have none
+    }
+    shownNote.current = snapshot.lastNote;
+  }
+  const editorNote = shownNote.current;
+  const showingEditor = screen === 'editor' && Boolean(snapshot.lastNote);
+
   return (
     <View style={[styles.root, { paddingTop: insets.top, paddingBottom: insets.bottom }]}>
       <StatusBar style="light" />
@@ -610,31 +619,7 @@ function Main() {
           onTableReset={resetTables}
           onClose={() => setScreen('list')}
         />
-      ) : screen === 'editor' && snapshot.lastNote ? (
-        <Editor
-          key={snapshot.lastNote.session || snapshot.lastNote.path}
-          note={snapshot.lastNote}
-          files={snapshot.files}
-          attachments={snapshot.attachments}
-          folders={snapshot.folders}
-          indexVersion={indexVersion}
-          onSaved={handleSaved}
-          jump={jump}
-          vaultUri={snapshot.vaultUri}
-          onReplaced={replaceFile}
-          isFavorite={snapshot.lastNote ? snapshot.favorites.includes(snapshot.lastNote.path) : false}
-          onToggleFavorite={() => snapshot.lastNote && setFavorite([snapshot.lastNote.path], !snapshot.favorites.includes(snapshot.lastNote.path))}
-          onSwitcher={() => setSwitcherOpen(true)}
-          onOpenTag={openTag}
-          onOpenLink={openLink}
-          onOpenNote={openNote}
-          onShowList={() => { setSnapshot(snapshotRef.current); persistNow(); setJump(null); setScreen('list'); }}
-          onRename={renameCurrent}
-          onDelete={deleteCurrent}
-          onMove={moveCurrent}
-          onAddImage={addImage}
-        />
-      ) : (
+      ) : showingEditor ? null : (
         <View style={styles.fill} {...listSwipe.panHandlers}>
         <NoteList
           files={snapshot.files}
@@ -665,6 +650,34 @@ function Main() {
         />
         </View>
       )}
+      {editorNote ? (
+        // The editor stays mounted while the notes list is showing, so opening a note never reloads it.
+        <View style={showingEditor ? styles.fill : styles.hidden}>
+        <Editor
+          visible={showingEditor}
+          note={editorNote}
+          files={snapshot.files}
+          attachments={snapshot.attachments}
+          folders={snapshot.folders}
+          indexVersion={indexVersion}
+          onSaved={handleSaved}
+          jump={jump}
+          vaultUri={snapshot.vaultUri}
+          onReplaced={replaceFile}
+          isFavorite={snapshot.lastNote ? snapshot.favorites.includes(snapshot.lastNote.path) : false}
+          onToggleFavorite={() => snapshot.lastNote && setFavorite([snapshot.lastNote.path], !snapshot.favorites.includes(snapshot.lastNote.path))}
+          onSwitcher={() => setSwitcherOpen(true)}
+          onOpenTag={openTag}
+          onOpenLink={openLink}
+          onOpenNote={openNote}
+          onShowList={() => { setSnapshot(snapshotRef.current); persistNow(); setJump(null); setScreen('list'); }}
+          onRename={renameCurrent}
+          onDelete={deleteCurrent}
+          onMove={moveCurrent}
+          onAddImage={addImage}
+        />
+        </View>
+      ) : null}
       {switcherOpen ? (
         <QuickSwitcher
           files={snapshot.files}
@@ -684,6 +697,7 @@ function Main() {
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: colors.background },
   fill: { flex: 1 },
+  hidden: { display: 'none' },
   notice: {
     position: 'absolute', left: 16, right: 16, bottom: 32, padding: 12, borderRadius: 8,
     backgroundColor: colors.surface, color: colors.text, borderLeftWidth: 3, borderLeftColor: colors.streak

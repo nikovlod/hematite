@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert, AppState, Keyboard, KeyboardAvoidingView, Linking, Pressable, ScrollView, StyleSheet, Text, TextInput, View
 } from 'react-native';
@@ -68,12 +68,13 @@ function SaveDot({ controller }) {
 
 export default function Editor({
   note, files, folders, attachments, indexVersion,
-  onSaved, onOpenLink, onOpenTag, onOpenNote, onShowList, onRename, onDelete, onMove, onAddImage, jump, vaultUri, onReplaced, isFavorite, onToggleFavorite, onSwitcher
+  visible, onSaved, onOpenLink, onOpenTag, onOpenNote, onShowList, onRename, onDelete, onMove, onAddImage, jump, vaultUri, onReplaced, isFavorite, onToggleFavorite, onSwitcher
 }) {
   const [mode, setMode] = useState('edit');
   const [panel, setPanel] = useState(null);
   const [draftName, setDraftName] = useState(note.name);
   const [ready, setReady] = useState(false);
+  const [shownId, setShownId] = useState(null); // the note the editor page has finished loading
   const [inTable, setInTable] = useState(false);
   const [calloutPicker, setCalloutPicker] = useState(false);
   const [renaming, setRenaming] = useState(false);
@@ -83,6 +84,8 @@ export default function Editor({
   const [find, setFind] = useState(null);
   const findTimer = useRef(null);
   const jumpRef = useRef(jump);
+  jumpRef.current = jump;
+  const readyRef = useRef(false);
   const webRef = useRef(null);
   const textRef = useRef(note.text);
   const dirtyRef = useRef(false);
@@ -90,7 +93,9 @@ export default function Editor({
   const onSavedRef = useRef(onSaved);
   const replacedRef = useRef(onReplaced);
   const vaultUriRef = useRef(vaultUri);
-  const noteRef = useRef(note);
+  // The note whose text is in the editor. A rename or move keeps the same session, so it follows those;
+  // opening another note changes it only once the old note's text has been taken care of.
+  const loadedRef = useRef(note);
   const lengthRef = useRef(note.text.length);
   const attachmentsRef = useRef(attachments);
   const filesRef = useRef(files);
@@ -98,13 +103,26 @@ export default function Editor({
   onSavedRef.current = onSaved;
   replacedRef.current = onReplaced;
   vaultUriRef.current = vaultUri;
-  noteRef.current = note;
+  if (note.session === loadedRef.current.session) {
+    loadedRef.current = note;
+  }
   attachmentsRef.current = attachments;
   filesRef.current = files;
 
   const send = useCallback(message => {
     if (webRef.current) {
       webRef.current.injectJavaScript('window.__recv(' + JSON.stringify(JSON.stringify(message)) + ');true;');
+    }
+  }, []);
+
+  // Writes text to a note and tells the app. Used for the open note and, in the background, for the note
+  // that was open just before another one.
+  const writeText = useCallback(async (target, text, mightHaveShrunk) => {
+    // After a shorter save the file is checked, because some Android versions leave the old tail behind.
+    const replacement = await saveNoteText(vaultUriRef.current, target, text, mightHaveShrunk);
+    onSavedRef.current(target.uri, text);
+    if (replacement) {
+      replacedRef.current(replacement, text, target.uri);
     }
   }, []);
 
@@ -115,22 +133,17 @@ export default function Editor({
     }
     dirtyRef.current = false;
     const text = textRef.current;
-    const target = noteRef.current; // Renaming keeps the editor open, so the file is read at save time.
+    const target = loadedRef.current; // Renaming keeps the editor open, so the file is read at save time.
     try {
-      // After a shorter save the file is checked, because some Android versions leave the old tail behind.
-      const replacement = await saveNoteText(vaultUriRef.current, target, text, text.length < lengthRef.current);
+      await writeText(target, text, text.length < lengthRef.current);
       lengthRef.current = text.length;
-      onSavedRef.current(target.uri, text);
-      if (replacement) {
-        replacedRef.current(replacement, text);
-      }
       saveDot.set(false);
     } catch (error) {
       dirtyRef.current = true;
       saveDot.set(true); // the dot only appears if saving fails
       console.warn('Hematite: save failed', error);
     }
-  }, [saveDot]);
+  }, [saveDot, writeText]);
 
   function persist() {
     dirtyRef.current = true;
@@ -138,8 +151,51 @@ export default function Editor({
     timerRef.current = setTimeout(flush, SAVE_DELAY_MS);
   }
 
+  // Another note was opened: the old note's unsaved text is saved in the background and the same editor
+  // page is pointed at the new note, so nothing has to be loaded again.
+  useLayoutEffect(() => {
+    const previous = loadedRef.current;
+    if (previous.session === note.session) {
+      return;
+    }
+    clearTimeout(timerRef.current);
+    clearTimeout(findTimer.current);
+    if (dirtyRef.current) {
+      const text = textRef.current;
+      writeText(previous, text, text.length < lengthRef.current).catch(error => console.warn('Hematite: save failed', error));
+    }
+    dirtyRef.current = false;
+    loadedRef.current = note;
+    textRef.current = note.text;
+    lengthRef.current = note.text.length;
+    saveDot.set(false);
+    setMode('edit');
+    setPanel(null);
+    setDraftName(note.name);
+    setRenaming(false);
+    setCalloutPicker(false);
+    setPropsOpen(false);
+    setOutlineItems(null);
+    setFind(null);
+    setInTable(false);
+    if (readyRef.current) {
+      send({ type: 'init', id: note.session, text: note.text, theme: themeVariables(), files: filesRef.current.map(file => file.name) });
+    }
+  }, [note.session]);
+
+  // Hiding the editor (the notes list is showing) must also put the keyboard away.
+  useEffect(() => {
+    if (!visible) {
+      Keyboard.dismiss();
+      send({ type: 'cmd', name: 'blur' });
+    }
+  }, [visible, send]);
+
   // Pick up changes made elsewhere (for example by git) once the cached text is showing.
   useEffect(() => {
+    if (!visible) {
+      return undefined;
+    }
     let cancelled = false;
     readNote(note.uri).then(fresh => {
       if (cancelled || dirtyRef.current || fresh === textRef.current) {
@@ -150,7 +206,7 @@ export default function Editor({
       send({ type: 'setText', text: fresh });
     }).catch(error => console.warn('Hematite: refresh failed', error));
     return () => { cancelled = true; };
-  }, [note.uri, send]);
+  }, [note.uri, visible, send]);
 
   useEffect(() => {
     const subscription = AppState.addEventListener('change', state => {
@@ -201,12 +257,20 @@ export default function Editor({
       return;
     }
     if (message.type === 'ready') {
+      readyRef.current = true;
       setReady(true);
-      send({ type: 'init', text: textRef.current, theme: themeVariables(), files: filesRef.current.map(file => file.name) });
-      if (jumpRef.current && jumpRef.current.uri === note.uri) {
-        send({ type: 'cmd', name: 'gotoMatch', arg: jumpRef.current });
+      send({ type: 'init', id: loadedRef.current.session, text: textRef.current, theme: themeVariables(), files: filesRef.current.map(file => file.name) });
+    } else if (message.type === 'opened') {
+      if (message.id === loadedRef.current.session) {
+        setShownId(message.id);
+        if (jumpRef.current && jumpRef.current.uri === loadedRef.current.uri) {
+          send({ type: 'cmd', name: 'gotoMatch', arg: jumpRef.current });
+        }
       }
     } else if (message.type === 'change') {
+      if (message.id !== loadedRef.current.session) {
+        return; // A late change from the note that was open before.
+      }
       textRef.current = message.text;
       persist();
     } else if (message.type === 'context') {
@@ -402,7 +466,7 @@ export default function Editor({
   }
 
   return (
-    <KeyboardAvoidingView style={styles.container} behavior="padding">
+    <KeyboardAvoidingView style={[styles.container, !visible && styles.hidden]} behavior="padding">
       <View style={styles.bar}>
         <Pressable onPress={() => { flush(); onShowList(); }} hitSlop={8}>
           <Text style={styles.barButton}>Notes</Text>
@@ -545,7 +609,7 @@ export default function Editor({
           keyboardDisplayRequiresUserAction={false}
           style={styles.web}
         />
-        {!ready ? (
+        {shownId !== note.session ? (
           // Shown for a moment while the editor starts, so the note is never blank.
           <ScrollView style={styles.placeholder} contentContainerStyle={styles.placeholderContent} pointerEvents="none">
             <Text style={styles.placeholderText}>{note.text.slice(0, 4000)}</Text>
@@ -597,6 +661,7 @@ export default function Editor({
 
 const styles = StyleSheet.create({
   container: { flex: 1 },
+  hidden: { display: 'none' },
   bar: {
     height: 48, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
     paddingHorizontal: 16, gap: 14, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.border
