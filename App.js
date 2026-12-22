@@ -984,7 +984,7 @@ function Main() {
       )}
       {editorNote ? (
         // The editor stays mounted while the notes list is showing, so opening a note never reloads it.
-        <View style={showingEditor ? styles.fill : styles.hidden}>
+        // It must be a direct child of the screen: its keyboard spacing is measured from its parent's edge.
         <Editor
           visible={showingEditor}
           note={editorNote}
@@ -1008,7 +1008,6 @@ function Main() {
           onMove={moveCurrent}
           onAddImage={addImage}
         />
-        </View>
       ) : null}
       {switcherOpen ? (
         <QuickSwitcher
@@ -1029,7 +1028,6 @@ function Main() {
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: colors.background },
   fill: { flex: 1 },
-  hidden: { display: 'none' },
   notice: {
     position: 'absolute', left: 16, right: 16, bottom: 32, padding: 12, borderRadius: 8,
     backgroundColor: colors.surface, color: colors.text, borderLeftWidth: 3, borderLeftColor: colors.streak
