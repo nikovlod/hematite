@@ -8,6 +8,7 @@
     "backgroundColor": "#17191C",
     "newArchEnabled": true,
     "plugins": [
+      "expo-secure-store",
       [
         "expo-splash-screen",
         {

@@ -13,10 +13,21 @@ import Settings from './src/Settings';
 import QuickSwitcher from './src/QuickSwitcher';
 import NoteList from './src/NoteList';
 import Editor from './src/Editor';
+import { LockScreen, PrivateSetup } from './src/PrivateScreens';
+import { isUnlocked, keyFor, lock, lockGeneration, readSecrets, registerPrivate, unlock } from './src/lockbox';
+import { isEmptyFolder, readHeader, writeHeader } from './src/privateVault';
+import { keyFromPassword, keyFromRecoveryCode, withPassword } from './src/privateCrypto';
+import { canUseBiometrics, disableBiometrics, enableBiometrics, keyFromBiometrics } from './src/biometrics';
+import { hasPrivateVaultSupport } from './src/nativeSupport';
+import * as FileSystem from 'expo-file-system/legacy';
 
 const pushRecent = (list, path) => [path].concat(list.filter(item => item !== path)).slice(0, 20);
 const remapPath = (list, from, to) => list.map(path => (path === from ? to : path));
 const SNAPSHOT_DELAY_MS = 600;
+const LOCK_AFTER_MS = 60 * 1000; // a private vault locks after this long away from the app
+const emptyVaultState = () => ({ files: [], folders: [], attachments: [], lastNote: null, favorites: [], recent: [] });
+const isPrivateVault = (snapshot, uri) => snapshot.vaults.some(vault => vault.uri === uri && vault.private);
+const REBUILD_MESSAGE = 'Private vaults need a rebuilt app: run npm run android, or make a new dev build.';
 let editorSessions = 0;
 // Each opened note gets an editor session. Renaming or moving the note keeps it, so the editor (and the
 // keyboard) stays put instead of reloading.
@@ -32,6 +43,12 @@ function Main() {
   const [jump, setJump] = useState(null);
   const [searchRequest, setSearchRequest] = useState(null);
   const [switcherOpen, setSwitcherOpen] = useState(false);
+  const [unlockedUri, setUnlockedUri] = useState(null);
+  const [setup, setSetup] = useState(null); // the folder a new private vault is being made in
+  const autoPrompt = useRef(true); // whether the lock screen asks for a fingerprint by itself
+  const awaySince = useRef(null);
+  const holdLock = useRef(false); // true while the image picker is open
+  const lockRef = useRef(null);
   const snapshotRef = useRef(null);
   const snapshotTimer = useRef(null);
   const shownNote = useRef(null);
@@ -63,17 +80,199 @@ function Main() {
   }
 
   async function refreshVault(vaultUri) {
+    const startedAt = lockGeneration();
     try {
       const { notes: files, folders, attachments } = await listNotes(vaultUri);
-      if (snapshotRef.current.vaultUri !== vaultUri) {
-        return; // The user switched vaults while this scan was running.
+      if (snapshotRef.current.vaultUri !== vaultUri || lockGeneration() !== startedAt) {
+        return; // The user switched vaults or locked this one while the scan was running.
       }
       update({ files, folders, attachments });
       await buildIndex(files); // Background read so search and backlinks work.
       setIndexVersion(version => version + 1);
     } catch (error) {
+      if (lockGeneration() !== startedAt) {
+        return;
+      }
+      if (error.privateVault) {
+        adoptPrivate(vaultUri);
+        return;
+      }
       showNotice('Could not read the vault folder. Choose it again.');
     }
+  }
+
+  function patchVault(uri, patch) {
+    update({ vaults: snapshotRef.current.vaults.map(vault => (vault.uri === uri ? Object.assign({}, vault, patch) : vault)) });
+  }
+
+  // Removes everything that came out of the open vault from memory and the screen.
+  function forgetContents() {
+    clearIndex();
+    shownNote.current = null;
+    setJump(null);
+    setSearchRequest(null);
+    setSwitcherOpen(false);
+    setNotice('');
+    setScreen('list');
+  }
+
+  // A folder turned out to be a private vault (made on another phone, say): treat it as locked from now on.
+  function adoptPrivate(uri) {
+    registerPrivate(uri);
+    patchVault(uri, { private: true });
+    if (snapshotRef.current.vaultUri === uri) {
+      forgetContents();
+      update(emptyVaultState());
+    }
+  }
+
+  function lockNow(promptForFingerprint) {
+    if (!isUnlocked(snapshotRef.current.vaultUri)) {
+      return;
+    }
+    autoPrompt.current = promptForFingerprint;
+    persistNow(); // Encrypts favourites and recent notes while the key is still here.
+    lock();
+    forgetContents();
+    update(emptyVaultState());
+    setUnlockedUri(null);
+  }
+  lockRef.current = lockNow;
+
+  function openVault(uri, key) {
+    unlock(uri, key);
+    update(readSecrets(snapshotRef.current, uri));
+    setUnlockedUri(uri);
+    setScreen('list');
+    refreshVault(uri);
+  }
+
+  async function turnOnBiometrics(uri, id, key) {
+    if (await enableBiometrics(id, key.slice())) {
+      patchVault(uri, { biometric: true, id });
+    }
+  }
+
+  async function unlockWithPassword(password, remember) {
+    const uri = snapshotRef.current.vaultUri;
+    const header = await readHeader(uri);
+    if (!header) {
+      throw new Error('the vault header is missing from the folder');
+    }
+    const key = await keyFromPassword(header, password);
+    if (!key || snapshotRef.current.vaultUri !== uri) {
+      return false;
+    }
+    patchVault(uri, { id: header.id });
+    openVault(uri, key);
+    if (remember) {
+      await turnOnBiometrics(uri, header.id, key);
+    }
+    return true;
+  }
+
+  async function unlockWithBiometrics() {
+    const uri = snapshotRef.current.vaultUri;
+    const vault = snapshotRef.current.vaults.find(item => item.uri === uri);
+    const header = await readHeader(uri);
+    if (!header || header.id !== vault.id) {
+      return false; // A different vault is in this folder now; the stored key is not for it.
+    }
+    const key = await keyFromBiometrics(vault.id);
+    if (!key || snapshotRef.current.vaultUri !== uri) {
+      return false;
+    }
+    openVault(uri, key);
+    return true;
+  }
+
+  async function recoverVault(code, password) {
+    const uri = snapshotRef.current.vaultUri;
+    const header = await readHeader(uri);
+    const key = header && await keyFromRecoveryCode(header, code);
+    if (!key) {
+      return false;
+    }
+    await writeHeader(uri, await withPassword(header, key, password));
+    patchVault(uri, { id: header.id });
+    openVault(uri, key);
+    return true;
+  }
+
+  async function changePassword(currentPassword, password) {
+    try {
+      const uri = snapshotRef.current.vaultUri;
+      const header = await readHeader(uri);
+      const key = header && await keyFromPassword(header, currentPassword);
+      if (!key) {
+        return false;
+      }
+      await writeHeader(uri, await withPassword(header, key, password));
+      return true;
+    } catch (error) {
+      showNotice('Could not change the password');
+      return false;
+    }
+  }
+
+  async function changeBiometrics(on) {
+    const uri = snapshotRef.current.vaultUri;
+    const header = await readHeader(uri);
+    if (!header) {
+      return;
+    }
+    if (!on) {
+      await disableBiometrics(header.id);
+      patchVault(uri, { biometric: false });
+      return;
+    }
+    // The stored key has to come from somewhere, and only the unlocked vault has it.
+    const key = keyFor(uri);
+    if (key) {
+      await turnOnBiometrics(uri, header.id, key);
+    }
+  }
+
+  async function newPrivateVault() {
+    if (!hasPrivateVaultSupport()) {
+      showNotice(REBUILD_MESSAGE);
+      return;
+    }
+    try {
+      const uri = await pickVault();
+      if (!uri) {
+        return;
+      }
+      if (await readHeader(uri)) {
+        openFolder(uri);
+      } else if (await isEmptyFolder(uri)) {
+        setSetup({ uri, name: vaultName(uri) });
+      } else {
+        showNotice('Choose an empty folder for a private vault');
+      }
+    } catch (error) {
+      showNotice('Could not read that folder');
+    }
+  }
+
+  async function finishSetup(keys, biometric) {
+    const { uri, name } = setup;
+    try {
+      await writeHeader(uri, keys.header);
+    } catch (error) {
+      return false;
+    }
+    registerPrivate(uri);
+    const vaults = snapshotRef.current.vaults.filter(vault => vault.uri !== uri).concat([{ uri, name, private: true, id: keys.header.id }]);
+    update({ vaults });
+    switchVault(uri);
+    update(emptyVaultState());
+    openVault(uri, keys.key);
+    setSetup(null);
+    if (biometric) {
+      await turnOnBiometrics(uri, keys.header.id, keys.key);
+    }
+    return true;
   }
 
   useEffect(() => {
@@ -87,10 +286,11 @@ function Main() {
       }
       applySyntax(saved.settings.syntax);
       applyTables(saved.settings.tables);
+      saved.vaults.filter(vault => vault.private).forEach(vault => registerPrivate(vault.uri));
       snapshotRef.current = saved;
       setSnapshot(saved);
       setScreen(saved.lastNote ? 'editor' : 'list');
-      if (saved.vaultUri) {
+      if (saved.vaultUri && !isPrivateVault(saved, saved.vaultUri)) {
         refreshVault(saved.vaultUri); // Runs in the background; the UI is already visible.
       }
     }
@@ -99,6 +299,10 @@ function Main() {
 
   useEffect(() => {
     const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (setup) {
+        setSetup(null);
+        return true;
+      }
       if (screen === 'settings') {
         setScreen('list');
         return true;
@@ -110,7 +314,7 @@ function Main() {
       return false;
     });
     return () => subscription.remove();
-  }, [screen]);
+  }, [screen, setup]);
 
   // Swiping left on the notes list goes back to the note you were reading.
   const listSwipe = useMemo(() => PanResponder.create({
@@ -126,10 +330,28 @@ function Main() {
     const subscription = AppState.addEventListener('change', state => {
       if (state !== 'active') {
         persistNow();
+        awaySince.current = awaySince.current || Date.now();
+        return;
+      }
+      const since = awaySince.current;
+      awaySince.current = null;
+      if (since && !holdLock.current && Date.now() - since >= LOCK_AFTER_MS) {
+        lockRef.current(true);
       }
     });
     return () => subscription.remove();
   }, []);
+
+  // Screenshots and the recent-apps preview are blocked while private content can be on screen.
+  const secure = Boolean(unlockedUri) || Boolean(setup);
+  useEffect(() => {
+    if (!hasPrivateVaultSupport()) {
+      return;
+    }
+    const screenCapture = require('expo-screen-capture');
+    (secure ? screenCapture.preventScreenCaptureAsync() : screenCapture.allowScreenCaptureAsync())
+      .catch(error => console.warn('Hematite: screen protection', error));
+  }, [secure]);
 
   function switchVault(uri) {
     const current = snapshotRef.current;
@@ -137,15 +359,28 @@ function Main() {
       setScreen('list');
       return;
     }
-    const stash = Object.assign({}, current.stash);
-    if (current.vaultUri) {
-      stash[current.vaultUri] = { files: current.files, folders: current.folders, attachments: current.attachments, lastNote: current.lastNote, favorites: current.favorites, recent: current.recent };
+    const leavingPrivate = isPrivateVault(current, current.vaultUri);
+    if (leavingPrivate) {
+      lockNow(false);
+      shownNote.current = null;
     }
-    const target = Object.assign({ files: [], folders: [], attachments: [], lastNote: null, favorites: [], recent: [] }, stash[uri] || {});
+    const latest = snapshotRef.current;
+    const stash = Object.assign({}, latest.stash);
+    if (latest.vaultUri && !leavingPrivate) {
+      stash[latest.vaultUri] = { files: latest.files, folders: latest.folders, attachments: latest.attachments, lastNote: latest.lastNote, favorites: latest.favorites, recent: latest.recent };
+    }
+    const enteringPrivate = isPrivateVault(latest, uri);
+    const target = Object.assign(emptyVaultState(), enteringPrivate ? {} : stash[uri] || {});
+    if (enteringPrivate) {
+      shownNote.current = null;
+      autoPrompt.current = true;
+    }
     clearIndex();
     update(Object.assign({ vaultUri: uri, stash }, target));
     setScreen('list');
-    refreshVault(uri);
+    if (!enteringPrivate) {
+      refreshVault(uri);
+    }
   }
 
   async function addVault() {
@@ -153,28 +388,62 @@ function Main() {
     if (!uri) {
       return;
     }
+    openFolder(uri);
+  }
+
+  async function openFolder(uri) {
+    let header = null;
+    try {
+      header = await readHeader(uri);
+    } catch (error) {
+      showNotice('Could not read that folder');
+      return;
+    }
+    if (header && !hasPrivateVaultSupport()) {
+      showNotice(REBUILD_MESSAGE);
+      return;
+    }
     const current = snapshotRef.current;
     if (!current.vaults.some(vault => vault.uri === uri)) {
       update({ vaults: current.vaults.concat([{ uri, name: vaultName(uri) }]) });
+    }
+    if (header) {
+      registerPrivate(uri);
+      patchVault(uri, { private: true, id: header.id });
+      if (snapshotRef.current.vaultUri === uri && !isUnlocked(uri)) {
+        adoptPrivate(uri);
+      }
     }
     switchVault(uri);
   }
 
   function removeVault(uri) {
     const current = snapshotRef.current;
-    const vaults = current.vaults.filter(vault => vault.uri !== uri);
-    const stash = Object.assign({}, current.stash);
+    const removed = current.vaults.find(vault => vault.uri === uri);
+    if (removed && removed.private) {
+      if (removed.id && hasPrivateVaultSupport()) {
+        disableBiometrics(removed.id);
+      }
+      if (uri === current.vaultUri) {
+        lockNow(false);
+      }
+    }
+    const latest = snapshotRef.current;
+    const vaults = latest.vaults.filter(vault => vault.uri !== uri);
+    const stash = Object.assign({}, latest.stash);
     delete stash[uri];
-    update({ vaults, stash });
-    if (uri !== current.vaultUri) {
+    const secrets = Object.assign({}, latest.secrets);
+    delete secrets[uri];
+    update({ vaults, stash, secrets });
+    if (uri !== latest.vaultUri) {
       return;
     }
-    clearIndex();
+    forgetContents();
     const next = vaults[0];
-    const target = Object.assign({ files: [], folders: [], attachments: [], lastNote: null, favorites: [], recent: [] }, next && stash[next.uri] ? stash[next.uri] : {});
+    const saved = next && !next.private ? stash[next.uri] : null;
+    const target = Object.assign(emptyVaultState(), saved || {});
     update(Object.assign({ vaultUri: next ? next.uri : null }, target));
-    setScreen('list');
-    if (next) {
+    if (next && !next.private) {
       refreshVault(next.uri);
     }
   }
@@ -228,7 +497,7 @@ function Main() {
       update({ files: insertByName(current.files, created), lastNote: Object.assign({ text: '', session: newSession() }, created), recent: pushRecent(current.recent, created.path) });
       setScreen('editor');
     } catch (error) {
-      showNotice('Could not create ' + name);
+      showNotice(/too long/.test(error.message) ? error.message : 'Could not create ' + name);
     }
   }
 
@@ -318,8 +587,12 @@ function Main() {
 
   async function addImage() {
     const current = snapshotRef.current;
+    let picked = null;
     try {
+      holdLock.current = true; // Choosing a picture takes the app to the background.
       const result = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], base64: true, quality: 0.8 });
+      holdLock.current = false;
+      picked = result.canceled ? null : result.assets[0].uri;
       if (result.canceled || !result.assets[0].base64) {
         return null;
       }
@@ -338,6 +611,12 @@ function Main() {
     } catch (error) {
       showNotice('Could not add the image');
       return null;
+    } finally {
+      holdLock.current = false;
+      // The picker leaves an unencrypted copy in the app's cache.
+      if (picked && isPrivateVault(current, current.vaultUri)) {
+        FileSystem.deleteAsync(picked, { idempotent: true }).catch(error => console.warn('Hematite: could not remove the copy', error));
+      }
     }
   }
 
@@ -553,7 +832,7 @@ function Main() {
       updateLinks(note, renamed, oldFiles, files);
       return true;
     } catch (error) {
-      showNotice('Could not rename ' + note.name);
+      showNotice(/too long/.test(error.message) ? error.message : 'Could not rename ' + note.name);
       return false;
     }
   }
@@ -596,6 +875,50 @@ function Main() {
     return null;
   }
 
+  const frame = [styles.root, { paddingTop: insets.top, paddingBottom: insets.bottom }];
+  const noticeText = notice !== '' ? <Text style={styles.notice}>{notice}</Text> : null;
+  const vault = snapshot.vaults.find(item => item.uri === snapshot.vaultUri);
+  const privateOpen = Boolean(vault && vault.private && unlockedUri === vault.uri);
+
+  if (setup) {
+    return (
+      <View style={frame}>
+        <StatusBar style="light" />
+        <PrivateSetup name={setup.name} canBiometric={canUseBiometrics()} onFinish={finishSetup} onCancel={() => setSetup(null)} />
+        {noticeText}
+      </View>
+    );
+  }
+  if (vault && vault.private && !privateOpen) {
+    return (
+      <View style={frame}>
+        <StatusBar style="light" />
+        {hasPrivateVaultSupport() ? (
+          <LockScreen
+            key={vault.uri}
+            name={vault.name}
+            canBiometric={canUseBiometrics()}
+            biometricOn={Boolean(vault.biometric)}
+            autoPrompt={autoPrompt.current}
+            onPassword={unlockWithPassword}
+            onBiometric={unlockWithBiometrics}
+            onRecover={recoverVault}
+            vaults={snapshot.vaults}
+            vaultUri={vault.uri}
+            onSwitchVault={switchVault}
+            onRemoveVault={removeVault}
+            onAddVault={addVault}
+          />
+        ) : (
+          <View style={styles.fill}>
+            <Text style={styles.notice}>{REBUILD_MESSAGE}</Text>
+          </View>
+        )}
+        {noticeText}
+      </View>
+    );
+  }
+
   // The last note shown is kept after it is deleted, so the editor stays mounted (hidden) for the next one.
   if (snapshot.lastNote) {
     if (!snapshot.lastNote.session) {
@@ -607,7 +930,7 @@ function Main() {
   const showingEditor = screen === 'editor' && Boolean(snapshot.lastNote);
 
   return (
-    <View style={[styles.root, { paddingTop: insets.top, paddingBottom: insets.bottom }]}>
+    <View style={frame}>
       <StatusBar style="light" />
       {screen === 'settings' ? (
         <Settings
@@ -618,6 +941,13 @@ function Main() {
           onTableChange={changeTable}
           onTableReset={resetTables}
           onClose={() => setScreen('list')}
+          security={privateOpen ? {
+            canBiometric: canUseBiometrics(),
+            biometricOn: Boolean(vault.biometric),
+            onBiometricChange: changeBiometrics,
+            onChangePassword: changePassword,
+            onLock: () => lockNow(false)
+          } : null}
         />
       ) : showingEditor ? null : (
         <View style={styles.fill} {...listSwipe.panHandlers}>
@@ -647,6 +977,8 @@ function Main() {
           onSwitcher={() => setSwitcherOpen(true)}
           onRenameFolder={renameFolder}
           onMoveFolder={moveFolder}
+          onNewPrivate={newPrivateVault}
+          onLock={privateOpen ? () => lockNow(false) : null}
         />
         </View>
       )}
@@ -689,7 +1021,7 @@ function Main() {
           onClose={() => setSwitcherOpen(false)}
         />
       ) : null}
-      {notice !== '' ? <Text style={styles.notice}>{notice}</Text> : null}
+      {noticeText}
     </View>
   );
 }

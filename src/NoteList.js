@@ -42,7 +42,7 @@ function buildRows(files, folders, expanded) {
   return rows;
 }
 
-export default function NoteList({ files, folders, indexVersion, hasVault, onOpen, onNew, onNewFolder, onDeleteFolder, onDaily, onPickVault, vaults, vaultUri, onSwitchVault, onRemoveVault, onSettings, searchRequest, onSearchHandled, onMoveNotes, onDeleteNotes, activePath, favorites, onFavorite, onSwitcher, onRenameFolder, onMoveFolder }) {
+export default function NoteList({ files, folders, indexVersion, hasVault, onOpen, onNew, onNewFolder, onDeleteFolder, onDaily, onPickVault, vaults, vaultUri, onSwitchVault, onRemoveVault, onSettings, searchRequest, onSearchHandled, onMoveNotes, onDeleteNotes, activePath, favorites, onFavorite, onSwitcher, onRenameFolder, onMoveFolder, onNewPrivate, onLock }) {
   const [query, setQuery] = useState('');
   const [view, setView] = useState('files');
   const [expanded, setExpanded] = useState(() => new Set());
@@ -234,6 +234,7 @@ export default function NoteList({ files, folders, indexVersion, hasVault, onOpe
         <Pressable style={styles.primary} onPress={onPickVault}>
           <Text style={styles.primaryText}>Open vault folder</Text>
         </Pressable>
+        <Pressable onPress={onNewPrivate}><Text style={styles.vaultAdd}>Create a private vault</Text></Pressable>
       </View>
     );
   }
@@ -279,6 +280,14 @@ export default function NoteList({ files, folders, indexVersion, hasVault, onOpe
           <Pressable onPress={() => { setShowVaults(false); onPickVault(); }}>
             <Text style={styles.vaultAdd}>+ Add vault…</Text>
           </Pressable>
+          <Pressable onPress={() => { setShowVaults(false); onNewPrivate(); }}>
+            <Text style={styles.vaultAdd}>+ New private vault…</Text>
+          </Pressable>
+          {onLock ? (
+            <Pressable onPress={() => { setShowVaults(false); onLock(); }}>
+              <Text style={styles.vaultAdd}>🔒 Lock this vault</Text>
+            </Pressable>
+          ) : null}
           <Text style={styles.vaultHint}>Long-press a vault to remove it from Hematite.</Text>
         </View>
       ) : null}

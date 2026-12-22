@@ -3,8 +3,7 @@ import {
   Alert, AppState, Keyboard, KeyboardAvoidingView, Linking, Pressable, ScrollView, StyleSheet, Text, TextInput, View
 } from 'react-native';
 import { WebView } from 'react-native-webview';
-import * as FileSystem from 'expo-file-system/legacy';
-import { readNote, saveNoteText } from './vault';
+import { readFileBase64, readNote, saveNoteText } from './vault';
 import { buildVocabulary, findBacklinks } from './notesIndex';
 import { extractOutline } from './Rendered';
 import { syntax, tables } from './appearance';
@@ -239,7 +238,7 @@ export default function Editor({
     let uri = null;
     if (found) {
       try {
-        const data = await FileSystem.readAsStringAsync(found.uri, { encoding: 'base64' });
+        const data = await readFileBase64(found.uri);
         const extension = found.name.split('.').pop().toLowerCase().replace('jpg', 'jpeg');
         uri = 'data:image/' + extension + ';base64,' + data;
       } catch (error) {

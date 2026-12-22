@@ -1,7 +1,11 @@
 import * as FileSystem from 'expo-file-system/legacy';
 import { byName, folderOf } from './sorting';
+import { keyFor } from './lockbox';
+import { openFile, openName, openText, sealFile, sealName, sealText, fromBase64, toBase64 } from './privateCrypto';
+import { HEADER_NAME, SPARE_NAME } from './privateVault';
 
 const SAF = FileSystem.StorageAccessFramework;
+const BASE64 = { encoding: 'base64' };
 const WIKILINK_PATTERN = /(\[\[[^\]]+\]\])/;
 
 // SAF URIs encode the real path in their last segment, e.g. primary%3AVault%2Fa.md
@@ -34,6 +38,31 @@ export async function listNotes(rootUri) {
   const notes = [];
   const folders = [];
   const attachments = [];
+  const key = keyFor(rootUri); // throws when this is a locked private vault
+
+  // In a private vault the names on disk are encrypted: files end in .hmx, everything else is a folder.
+  async function walkPrivate(directoryUri, parentPath) {
+    const children = await SAF.readDirectoryAsync(directoryUri);
+    await Promise.all(children.map(async uri => {
+      const diskName = documentId(uri).split('/').pop();
+      const isFile = diskName.endsWith('.hmx');
+      let name;
+      try {
+        name = openName(key, isFile ? diskName.slice(0, -4) : diskName);
+      } catch (error) {
+        return; // The header, or a file some other app put here.
+      }
+      const path = parentPath + name;
+      if (!isFile) {
+        folders.push({ uri, name, path });
+        await walkPrivate(uri, path + '/');
+      } else if (name.endsWith('.md')) {
+        notes.push({ uri, name: name.slice(0, -3), path });
+      } else if (IMAGE_PATTERN.test(name)) {
+        attachments.push({ uri, name, path });
+      }
+    }));
+  }
 
   // Returns true when the entry turned out to be a folder.
   async function walk(directoryUri, folderName) {
@@ -50,6 +79,12 @@ export async function listNotes(rootUri) {
       if (name.startsWith('.')) {
         return; // Skips .obsidian, .git and other hidden entries.
       }
+      if (path === HEADER_NAME || path === SPARE_NAME) {
+        // A private vault this device did not know about yet. Writing plain notes into it must not happen.
+        const found = new Error('This folder is a private vault');
+        found.privateVault = true;
+        throw found;
+      }
       if (name.endsWith('.md')) {
         notes.push({ uri, name: name.slice(0, -3), path });
       } else if (IMAGE_PATTERN.test(name)) {
@@ -62,7 +97,11 @@ export async function listNotes(rootUri) {
     return children.length > 0 || !folderName.includes('.');
   }
 
-  await walk(rootUri, '');
+  if (key) {
+    await walkPrivate(rootUri, '');
+  } else {
+    await walk(rootUri, '');
+  }
   notes.sort(byName);
   folders.sort(byName);
   return { notes, folders, attachments };
@@ -73,8 +112,14 @@ export async function listNotes(rootUri) {
  * @param {string} uri - The note URI.
  * @returns {Promise<string>}
  */
-export function readNote(uri) {
-  return FileSystem.readAsStringAsync(uri);
+export async function readNote(uri) {
+  const key = keyFor(uri);
+  if (!key) {
+    return FileSystem.readAsStringAsync(uri);
+  }
+  const data = await FileSystem.readAsStringAsync(uri, BASE64);
+  keyFor(uri); // The vault may have locked while the file was being read.
+  return openText(key, data);
 }
 
 /**
@@ -83,8 +128,27 @@ export function readNote(uri) {
  * @param {string} text - The new contents.
  * @returns {Promise<void>}
  */
-export function writeNote(uri, text) {
-  return FileSystem.writeAsStringAsync(uri, text);
+export async function writeNote(uri, text) {
+  const key = keyFor(uri);
+  if (!key) {
+    return FileSystem.writeAsStringAsync(uri, text);
+  }
+  return FileSystem.writeAsStringAsync(uri, sealText(key, text), BASE64);
+}
+
+/**
+ * Reads any file (an image) as base64.
+ * @param {string} uri
+ * @returns {Promise<string>}
+ */
+export async function readFileBase64(uri) {
+  const key = keyFor(uri);
+  const data = await FileSystem.readAsStringAsync(uri, BASE64);
+  if (!key) {
+    return data;
+  }
+  keyFor(uri);
+  return toBase64(openFile(key, data));
 }
 
 /**
@@ -95,6 +159,13 @@ export function writeNote(uri, text) {
  * @returns {Promise<{uri: string, name: string, path: string}>}
  */
 export async function createNote(directoryUri, name, folderPath = '', text = '') {
+  const key = keyFor(directoryUri);
+  if (key) {
+    const sealed = sealText(key, text); // Prepared first, so a failure leaves no empty file behind.
+    const created = await SAF.createFileAsync(directoryUri, sealName(key, name + '.md') + '.hmx', 'application/octet-stream');
+    await FileSystem.writeAsStringAsync(created, sealed, BASE64);
+    return { uri: created, name, path: folderPath + name + '.md' };
+  }
   // octet-stream keeps the exact file name; text/* types can add their own extension.
   // A new document is already empty, so only notes with text need a write.
   const uri = await SAF.createFileAsync(directoryUri, name + '.md', 'application/octet-stream');
@@ -130,6 +201,12 @@ export function splitWikilinks(line) {
   });
 }
 
+// The folder holding a file, taken from the file's own URI.
+function parentOfDocument(uri) {
+  const id = documentId(uri);
+  return uri.split('/document/')[0] + '/document/' + encodeURIComponent(id.slice(0, id.lastIndexOf('/')));
+}
+
 // A note's folder as a URI. Root-level notes live directly in the vault folder.
 function parentUri(rootUri, path) {
   const slash = path.lastIndexOf('/');
@@ -150,8 +227,14 @@ function parentUri(rootUri, path) {
  * @returns {Promise<{uri: string, name: string, path: string}>}
  */
 export async function renameNote(rootUri, note, newName, text) {
-  const directory = parentUri(rootUri, note.path);
   const folder = folderOf(note.path);
+  if (keyFor(note.uri)) {
+    // Folder names are encrypted on disk, so the parent comes from the file's own address.
+    const created = await createNote(parentOfDocument(note.uri), newName, folder, text);
+    await FileSystem.deleteAsync(note.uri, { idempotent: true });
+    return created;
+  }
+  const directory = parentUri(rootUri, note.path);
   let source = note;
   if (newName.toLowerCase() === note.name.toLowerCase()) {
     // A change of letter case only: storage that ignores case would see the same name and add " (1)",
@@ -179,8 +262,9 @@ export function deleteNote(uri) {
  * @param {string} name - The new folder's name.
  * @returns {Promise<string>} The new folder's URI.
  */
-export function makeFolder(parentUri, name) {
-  return SAF.makeDirectoryAsync(parentUri, name);
+export async function makeFolder(parentUri, name) {
+  const key = keyFor(parentUri);
+  return SAF.makeDirectoryAsync(parentUri, key ? sealName(key, name) : name);
 }
 
 /**
@@ -208,6 +292,13 @@ export async function moveNote(rootUri, note, destination, text) {
  * @returns {Promise<{uri: string, name: string, path: string}>}
  */
 export async function saveImage(directoryUri, name, base64, mimeType, folderPath = '') {
+  const key = keyFor(directoryUri);
+  if (key) {
+    const sealed = sealFile(key, fromBase64(base64));
+    const created = await SAF.createFileAsync(directoryUri, sealName(key, name) + '.hmx', 'application/octet-stream');
+    await FileSystem.writeAsStringAsync(created, sealed, BASE64);
+    return { uri: created, name, path: folderPath + name };
+  }
   const uri = await SAF.createFileAsync(directoryUri, name, mimeType);
   await FileSystem.writeAsStringAsync(uri, base64, { encoding: FileSystem.EncodingType.Base64 });
   const savedName = documentId(uri).split('/').pop();
@@ -235,6 +326,10 @@ export function vaultName(uri) {
  * @returns {Promise<{uri: string, name: string, path: string}|null>} The replacement file, or null when the plain write was enough.
  */
 export async function saveNoteText(rootUri, note, text, mightHaveShrunk) {
+  if (keyFor(note.uri)) {
+    await writeNote(note.uri, text); // Encrypted files record their length, so leftover bytes do no harm.
+    return null;
+  }
   await FileSystem.writeAsStringAsync(note.uri, text);
   if (!mightHaveShrunk) {
     return null;
@@ -257,8 +352,9 @@ async function copyChildren(sourceUri, targetUri) {
   for (const child of children) {
     const name = documentId(child).split('/').pop();
     const info = await FileSystem.getInfoAsync(child);
-    let isFolder = Boolean(info.isDirectory);
-    if (!isFolder) {
+    const encrypted = Boolean(keyFor(sourceUri));
+    let isFolder = encrypted ? !name.endsWith('.hmx') : Boolean(info.isDirectory);
+    if (!isFolder && !encrypted) {
       // Some providers do not say; a readable, non-empty listing means it is a folder.
       try {
         isFolder = (await SAF.readDirectoryAsync(child)).length > 0;
@@ -290,7 +386,7 @@ async function copyChildren(sourceUri, targetUri) {
  * @returns {Promise<string>} The copy's URI.
  */
 export async function copyFolderTo(folder, parentUri, name) {
-  const target = await SAF.makeDirectoryAsync(parentUri, name);
+  const target = await makeFolder(parentUri, name);
   try {
     await copyChildren(folder.uri, target);
   } catch (error) {

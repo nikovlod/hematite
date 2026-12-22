@@ -3,6 +3,7 @@ import { readNote, saveNoteText } from './vault';
 import { compareText, folderOf } from './sorting';
 
 const contents = new Map(); // note uri -> text, kept in memory only so launch stays fast
+let generation = 0; // goes up when the index is cleared, so a slow read cannot put old text back
 const LINK_PATTERN = /\[\[([^\]|#\n]+)/g;
 const BATCH_SIZE = 8;
 
@@ -23,14 +24,18 @@ function linkTargets(text) {
  * @returns {Promise<void>}
  */
 export async function buildIndex(files) {
-  for (let start = 0; start < files.length; start += BATCH_SIZE) {
+  const startedAt = generation;
+  for (let start = 0; start < files.length && generation === startedAt; start += BATCH_SIZE) {
     const batch = files.slice(start, start + BATCH_SIZE);
     await Promise.all(batch.map(async file => {
       if (contents.has(file.uri)) {
         return;
       }
       try {
-        contents.set(file.uri, await readNote(file.uri));
+        const text = await readNote(file.uri);
+        if (generation === startedAt) {
+          contents.set(file.uri, text);
+        }
       } catch (error) {
         console.warn('Hematite: could not index', file.uri, error);
       }
@@ -240,6 +245,7 @@ export function searchTag(tag) {
  * Forgets every indexed note. Called when switching vaults.
  */
 export function clearIndex() {
+  generation += 1;
   contents.clear();
 }
 

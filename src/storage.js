@@ -1,9 +1,10 @@
 import * as FileSystem from 'expo-file-system/legacy';
+import { redact } from './lockbox';
 
 const SNAPSHOT_PATH = FileSystem.documentDirectory + 'hematite-snapshot.json';
 
 function emptySnapshot() {
-  return { vaultUri: null, vaults: [], stash: {}, settings: { syntax: {}, tables: {} }, files: [], folders: [], attachments: [], lastNote: null, favorites: [], recent: [] };
+  return { vaultUri: null, vaults: [], stash: {}, settings: { syntax: {}, tables: {} }, files: [], folders: [], attachments: [], lastNote: null, favorites: [], recent: [], secrets: {} };
 }
 
 /**
@@ -28,7 +29,7 @@ export async function loadSnapshot() {
  */
 export async function saveSnapshot(snapshot) {
   try {
-    await FileSystem.writeAsStringAsync(SNAPSHOT_PATH, JSON.stringify(snapshot));
+    await FileSystem.writeAsStringAsync(SNAPSHOT_PATH, JSON.stringify(redact(snapshot)));
   } catch (error) {
     console.warn('Hematite: could not save snapshot', error);
   }

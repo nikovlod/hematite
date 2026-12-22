@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View } from 'react-native';
 import { DEFAULT_SYNTAX, DEFAULT_TABLES, SWATCHES, SYNTAX_LABELS } from './appearance';
 import { colors } from './theme';
+import { PasswordInput, passwordProblem } from './PrivateScreens';
 
 function sampleStyle(key, color) {
   if (key.startsWith('heading')) {
@@ -98,17 +99,57 @@ function TablePreview({ grid }) {
   );
 }
 
-export default function Settings({ overrides, onChange, onReset, onClose, tables, onTableChange, onTableReset }) {
+// Shown only while a private vault is unlocked.
+function PrivateVaultSettings({ security }) {
+  const [current, setCurrent] = useState('');
+  const [password, setPassword] = useState('');
+  const [repeat, setRepeat] = useState('');
+  const [message, setMessage] = useState('');
+
+  async function change() {
+    const wrong = passwordProblem(password, repeat);
+    if (wrong) {
+      setMessage(wrong);
+      return;
+    }
+    setMessage('Changing…');
+    if (await security.onChangePassword(current, password)) {
+      setCurrent('');
+      setPassword('');
+      setRepeat('');
+      setMessage('Password changed.');
+    } else {
+      setMessage('Not changed. Check your current password.');
+    }
+  }
+
+  return (
+    <View style={styles.item}>
+      <Text style={styles.section}>Private vault</Text>
+      {security.canBiometric ? <ToggleRow label="Unlock with fingerprint" value={security.biometricOn} onChange={security.onBiometricChange} /> : null}
+      <PasswordInput value={current} onChangeText={setCurrent} placeholder="Current password" />
+      <PasswordInput value={password} onChangeText={setPassword} placeholder="New password" />
+      <PasswordInput value={repeat} onChangeText={setRepeat} placeholder="Repeat new password" />
+      {message ? <Text style={styles.hint}>{message}</Text> : null}
+      <Pressable onPress={change}><Text style={styles.barButton}>Change password</Text></Pressable>
+      <Pressable onPress={security.onLock}><Text style={styles.barButton}>Lock now</Text></Pressable>
+    </View>
+  );
+}
+
+export default function Settings({ overrides, onChange, onReset, onClose, tables, onTableChange, onTableReset, security }) {
   const grid = Object.assign({}, DEFAULT_TABLES, tables);
   const resolved = Object.assign({}, DEFAULT_SYNTAX, overrides);
   return (
     <View style={styles.container}>
       <View style={styles.bar}>
         <Pressable onPress={onClose} hitSlop={8}><Text style={styles.barButton}>Back</Text></Pressable>
-        <Text style={styles.title}>Markdown colours</Text>
+        <Text style={styles.title}>Settings</Text>
         <Pressable onPress={onReset} hitSlop={8}><Text style={styles.barButton}>Reset</Text></Pressable>
       </View>
       <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.content}>
+        {security ? <PrivateVaultSettings security={security} /> : null}
+        <Text style={styles.section}>Markdown colours</Text>
         <Text style={styles.hint}>These are your defaults. They apply to every note and are kept between launches.</Text>
         {SYNTAX_LABELS.map(item => (
           <View key={item.key} style={styles.item}>

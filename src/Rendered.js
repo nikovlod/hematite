@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Image, Linking, Modal, PanResponder, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
-import * as FileSystem from 'expo-file-system/legacy';
+import { readFileBase64 } from './vault';
 import { parseFrontmatter } from './markdown';
 import { syntax } from './appearance';
 import { colors } from './theme';
@@ -148,7 +148,7 @@ function EmbeddedImage({ name, attachments, onEdit }) {
   useEffect(() => {
     if (!attachment || imageCache.has(attachment.uri)) return undefined;
     let cancelled = false;
-    FileSystem.readAsStringAsync(attachment.uri, { encoding: 'base64' }).then(data => {
+    readFileBase64(attachment.uri).then(data => {
       const extension = attachment.name.split('.').pop().toLowerCase().replace('jpg', 'jpeg');
       const uri = 'data:image/' + extension + ';base64,' + data;
       imageCache.set(attachment.uri, uri);
